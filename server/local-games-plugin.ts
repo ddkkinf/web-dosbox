@@ -323,14 +323,101 @@ export function localGamesPlugin(customGamesDir?: string): Plugin {
   };
 
   function resolveSafeChild(entryId: string): string | null {
-    if (!entryId || entryId.includes("/") || entryId.includes("\\") || entryId.startsWith(".")) {
+    if (!entryId || entryId.includes("\\")) {
       return null;
     }
-    const resolved = path.resolve(gamesDir, entryId);
+    const segments = entryId.split("/");
+    if (segments.length === 0 || segments.length > 2) {
+      return null;
+    }
+    if (
+      segments.some(
+        (seg) => !seg || seg === "." || seg === ".." || seg.startsWith("."),
+      )
+    ) {
+      return null;
+    }
+    const resolved = path.resolve(gamesDir, ...segments);
     if (!resolved.startsWith(gamesDir + path.sep)) {
       return null;
     }
     return resolved;
+  }
+
+  function hasDirectGameFiles(dirPath: string): boolean {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      if (!entry.isFile()) continue;
+      if (entry.name.toLowerCase() === "game.json") return true;
+      if (isExecutable(entry.name)) return true;
+    }
+    return false;
+  }
+
+  function buildDirectoryGameItem(
+    entryId: string,
+    fullPath: string,
+    folderName: string,
+    folderGroup?: string,
+  ): LocalGameResponseItem | null {
+    const meta =
+      readJsonIfExists<LocalGameMeta>(path.join(fullPath, "game.json")) ?? {};
+    const effectiveRoot = resolveEffectiveGameDir(fullPath);
+    const files = scanDirectoryFiles(effectiveRoot);
+    if (files.length === 0) return null;
+
+    const relPaths = files.map((f) => f.relPath);
+    const rawExecs = relPaths.filter(isExecutable);
+    if (rawExecs.length === 0) return null;
+
+    const userExecs = rawExecs.filter(
+      (e) => !INTERNAL_DRIVERS.has(path.basename(e).toUpperCase()),
+    );
+    const executables = userExecs.length > 0 ? userExecs : rawExecs;
+    const entry = meta.entry || pickDefaultEntry(executables);
+    const orderedExecs = [
+      entry,
+      ...executables.filter((e) => e.toUpperCase() !== entry.toUpperCase()),
+    ];
+    const saveFile = meta.saveFile || pickDefaultSaveFile(relPaths);
+    const totalSize = files.reduce((sum, f) => sum + f.size, 0);
+
+    const cover =
+      findCoverFile(fullPath) ||
+      (effectiveRoot !== fullPath ? findCoverFile(effectiveRoot) : undefined);
+    const encodedId = encodeURIComponent(entryId);
+    const coverImage =
+      meta.coverImage ||
+      (cover
+        ? `/api/local-games/${encodedId}/cover?t=${Math.floor(cover.mtimeMs)}`
+        : undefined);
+
+    return {
+      id: entryId,
+      title: meta.title || folderName,
+      originalTitle: meta.originalTitle,
+      version: meta.version,
+      releaseYear: meta.releaseYear,
+      developer: meta.developer,
+      genre: meta.genre || "DOS 게임",
+      description:
+        meta.description || `${formatDisplayPath(fullPath)} 로컬 폴더 게임`,
+      gameFile: `/api/local-games/${encodedId}/bundle`,
+      entry,
+      executables: orderedExecs,
+      saveFile,
+      cycles: meta.cycles,
+      useMouse: meta.useMouse,
+      coverImage,
+      badge: meta.badge || "로컬 폴더",
+      group: meta.group || folderGroup,
+      category: meta.category,
+      sourceType: "local-dir",
+      localPath: formatDisplayPath(fullPath),
+      totalSize,
+      order: meta.order,
+    };
   }
 
   function scanGames(): LocalGameResponseItem[] {
@@ -344,55 +431,35 @@ export function localGamesPlugin(customGamesDir?: string): Plugin {
       const fullPath = path.join(gamesDir, dirent.name);
 
       if (dirent.isDirectory()) {
-        const meta = readJsonIfExists<LocalGameMeta>(path.join(fullPath, "game.json")) ?? {};
-        const effectiveRoot = resolveEffectiveGameDir(fullPath);
-        const files = scanDirectoryFiles(effectiveRoot);
-        if (files.length === 0) continue;
+        if (hasDirectGameFiles(fullPath)) {
+          const item = buildDirectoryGameItem(dirent.name, fullPath, dirent.name);
+          if (item) games.push(item);
+        } else {
+          // Check if this directory is a parent group folder containing multiple game subfolders
+          const subDirs = fs
+            .readdirSync(fullPath, { withFileTypes: true })
+            .filter((d) => d.isDirectory() && !d.name.startsWith("."));
 
-        const relPaths = files.map((f) => f.relPath);
-        const rawExecs = relPaths.filter(isExecutable);
-        const userExecs = rawExecs.filter(
-          (e) => !INTERNAL_DRIVERS.has(path.basename(e).toUpperCase()),
-        );
-        const executables = userExecs.length > 0 ? userExecs : rawExecs;
-        const entry = meta.entry || pickDefaultEntry(executables);
-        const orderedExecs = [
-          entry,
-          ...executables.filter((e) => e.toUpperCase() !== entry.toUpperCase()),
-        ];
-        const saveFile = meta.saveFile || pickDefaultSaveFile(relPaths);
-        const totalSize = files.reduce((sum, f) => sum + f.size, 0);
+          const groupItems: LocalGameResponseItem[] = [];
+          for (const sub of subDirs) {
+            const subPath = path.join(fullPath, sub.name);
+            const item = buildDirectoryGameItem(
+              `${dirent.name}/${sub.name}`,
+              subPath,
+              sub.name,
+              dirent.name,
+            );
+            if (item) groupItems.push(item);
+          }
 
-        const cover = findCoverFile(fullPath) || (effectiveRoot !== fullPath ? findCoverFile(effectiveRoot) : undefined);
-        const encodedId = encodeURIComponent(dirent.name);
-        const coverImage =
-          meta.coverImage ||
-          (cover ? `/api/local-games/${encodedId}/cover?t=${Math.floor(cover.mtimeMs)}` : undefined);
-
-        games.push({
-          id: dirent.name,
-          title: meta.title || dirent.name,
-          originalTitle: meta.originalTitle,
-          version: meta.version,
-          releaseYear: meta.releaseYear,
-          developer: meta.developer,
-          genre: meta.genre || "DOS 게임",
-          description: meta.description || `${formatDisplayPath(fullPath)} 로컬 폴더 게임`,
-          gameFile: `/api/local-games/${encodedId}/bundle`,
-          entry,
-          executables: orderedExecs,
-          saveFile,
-          cycles: meta.cycles,
-          useMouse: meta.useMouse,
-          coverImage,
-          badge: meta.badge || "로컬 폴더",
-          group: meta.group,
-          category: meta.category,
-          sourceType: "local-dir",
-          localPath: formatDisplayPath(fullPath),
-          totalSize,
-          order: meta.order,
-        });
+          if (groupItems.length > 0) {
+            games.push(...groupItems);
+          } else {
+            // Fallback: single wrapped game folder
+            const item = buildDirectoryGameItem(dirent.name, fullPath, dirent.name);
+            if (item) games.push(item);
+          }
+        }
       } else if (dirent.isFile() && dirent.name.toLowerCase().endsWith(".zip")) {
         const baseName = dirent.name.slice(0, -4);
         const meta =

@@ -267,10 +267,10 @@ export function Game({ game, onExit }: GameProps) {
   const [enabledToggleFns, setEnabledToggleFns] = useState(false);
   const [enabledToggleFullscreen, setEnabledToggleFullscreen] = useState(false);
   const [enabledToggleKeyboard, setEnabledToggleKeyboard] = useState(
-    game.id.startsWith("water2"),
+    game.id.includes("water2"),
   );
   const [enabledTenkeyless, setEnabledTenkeyless] = useState(
-    game.id.startsWith("water2") ||
+    game.id.includes("water2") ||
       game.id.toLowerCase().includes("prince") ||
       game.entry.toUpperCase() === "KOEI.COM",
   );

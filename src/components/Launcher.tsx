@@ -214,10 +214,8 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     });
   }, [games, searchQuery, selectedCategory]);
 
-  // Group variants (original + patches/mods) into a single card automatically:
-  // 1) Explicit `game.group` in game.json
-  // 2) Folder naming convention: `<base>` + `<base>_<variant>` (e.g. water2 + water2_*, eiketsuden + eiketsuden_*)
-  // 3) Shared base title before `:` or `(` (e.g. "삼국지 영걸전 (원본)" & "삼국지 영걸전: 돗으모드")
+  // Group games strictly by parent folder group (or explicit `game.json` group field).
+  // No fragile folder-prefix or title guessing -> zero false positives.
   const displayGroups = useMemo(() => {
     if (!groupVariants) {
       return filteredGames.map((g) => ({
@@ -226,53 +224,14 @@ export function Launcher({ onSelectGame }: LauncherProps) {
       }));
     }
 
-    const idSet = new Set(filteredGames.map((g) => g.id.toLowerCase()));
-    const normalizeBaseTitle = (title: string): string =>
-      title
-        .split(/[:(（]/)[0]
-        .trim()
-        .toLowerCase()
-        .replace(/\s+/g, " ");
-
-    const titleCounts = new Map<string, number>();
-    for (const g of filteredGames) {
-      const base = normalizeBaseTitle(g.title);
-      if (base) {
-        titleCounts.set(base, (titleCounts.get(base) ?? 0) + 1);
-      }
-    }
-
-    const resolveGroupKey = (game: GameConfig): string => {
-      if (game.group && game.group.trim()) {
-        return `group:${game.group.trim().toLowerCase()}`;
-      }
-      const lowerId = game.id.toLowerCase();
-      const underscoreIdx = lowerId.indexOf("_");
-      if (underscoreIdx > 0) {
-        const prefix = lowerId.slice(0, underscoreIdx);
-        if (idSet.has(prefix)) {
-          return `prefix:${prefix}`;
-        }
-      } else {
-        const hasChildVariant = filteredGames.some((other) =>
-          other.id.toLowerCase().startsWith(`${lowerId}_`),
-        );
-        if (hasChildVariant) {
-          return `prefix:${lowerId}`;
-        }
-      }
-      const baseTitle = normalizeBaseTitle(game.title);
-      if (baseTitle && (titleCounts.get(baseTitle) ?? 0) > 1) {
-        return `title:${baseTitle}`;
-      }
-      return game.id;
-    };
-
     const groups: Array<{ groupKey: string; variants: GameConfig[] }> = [];
     const groupMap = new Map<string, GameConfig[]>();
 
     for (const game of filteredGames) {
-      const key = resolveGroupKey(game);
+      const key =
+        game.group && game.group.trim()
+          ? `group:${game.group.trim().toLowerCase()}`
+          : game.id;
       let list = groupMap.get(key);
       if (!list) {
         list = [];
@@ -653,7 +612,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                       <div class="absolute top-2.5 left-2.5 z-10 flex items-center gap-1.5">
                         {isGrouped && (
                           <span class="px-2 py-0.5 text-[10px] font-bold rounded bg-emerald-500/95 text-gray-950 shadow-md">
-                            {variants.length}개 버전 통합
+                            📂 {game.group ? `${game.group} · ` : ""}{variants.length}종
                           </span>
                         )}
                         {game.badge && (

@@ -318,10 +318,22 @@ async function collectDirHandleFiles(
   return results;
 }
 
+async function dirHandleHasDirectGameFiles(dirHandle: any): Promise<boolean> {
+  for await (const [name, entry] of dirHandle.entries()) {
+    if (name.startsWith(".")) continue;
+    if (entry.kind !== "file") continue;
+    if (name.toLowerCase() === "game.json") return true;
+    if (isExecutable(name)) return true;
+  }
+  return false;
+}
+
 async function buildGameConfigFromDirHandle(
   id: string,
   dirHandle: any,
   parentName: string,
+  folderGroup?: string,
+  folderName?: string,
 ): Promise<(GameConfig & { _order: number }) | null> {
   const allEntries = await collectDirHandleFiles(dirHandle);
   if (allEntries.length === 0) return null;
@@ -370,7 +382,8 @@ async function buildGameConfigFromDirHandle(
     (e) => !INTERNAL_DRIVERS.has(getBaseName(e).toUpperCase()),
   );
   const executables = userExecs.length > 0 ? userExecs : rawExecs;
-  const preset = PRESET_METADATA[id] || {};
+  const leafName = folderName || id;
+  const preset = PRESET_METADATA[leafName] || {};
   const meta = { ...preset, ...customMeta };
   const entry = meta.entry || pickDefaultEntry(executables);
   const orderedExecs = [
@@ -383,14 +396,14 @@ async function buildGameConfigFromDirHandle(
 
   return {
     id,
-    title: meta.title || id,
+    title: meta.title || leafName,
     originalTitle: meta.originalTitle,
     version: meta.version,
     releaseYear: meta.releaseYear,
     developer: meta.developer,
     genre: meta.genre || "DOS 게임",
     description:
-      meta.description || `${parentName}/${id} 로컬 폴더에서 불러온 DOS 게임`,
+      meta.description || `${parentName}/${leafName} 로컬 폴더에서 불러온 DOS 게임`,
     gameFile: `browser-dir://${id}`,
     entry,
     executables: orderedExecs,
@@ -399,10 +412,10 @@ async function buildGameConfigFromDirHandle(
     useMouse: meta.useMouse,
     coverImage,
     badge: meta.badge || "로컬 폴더",
-    group: meta.group,
+    group: meta.group || folderGroup,
     category: meta.category,
     sourceType: "browser-dir",
-    localPath: `${parentName}/${id}`,
+    localPath: `${parentName}/${leafName}`,
     _order: meta.order ?? 999,
   };
 }
@@ -417,14 +430,38 @@ export async function scanDirectoryHandleForGames(rootHandle: any): Promise<{
   // Check subdirectories first (e.g. picking ~/games/dos-box)
   for await (const [name, entry] of rootHandle.entries()) {
     if (name.startsWith(".")) continue;
-    if (entry.kind === "directory") {
+    if (entry.kind !== "directory") continue;
+
+    if (await dirHandleHasDirectGameFiles(entry)) {
       const config = await buildGameConfigFromDirHandle(
         name,
         entry,
         rootHandle.name,
       );
-      if (config) {
-        games.push(config);
+      if (config) games.push(config);
+    } else {
+      // Parent group folder containing multiple game subfolders (e.g. ~/games/dos-box/대항해시대2/water2)
+      const groupItems: Array<GameConfig & { _order: number }> = [];
+      for await (const [subName, subEntry] of entry.entries()) {
+        if (subName.startsWith(".") || subEntry.kind !== "directory") continue;
+        const subConfig = await buildGameConfigFromDirHandle(
+          `${name}/${subName}`,
+          subEntry,
+          `${rootHandle.name}/${name}`,
+          name,
+          subName,
+        );
+        if (subConfig) groupItems.push(subConfig);
+      }
+      if (groupItems.length > 0) {
+        games.push(...groupItems);
+      } else {
+        const fallbackConfig = await buildGameConfigFromDirHandle(
+          name,
+          entry,
+          rootHandle.name,
+        );
+        if (fallbackConfig) games.push(fallbackConfig);
       }
     }
   }
@@ -479,7 +516,26 @@ export async function scanFileListForGames(fileList: FileList): Promise<{
     return !rel.includes("/") && isExecutable(rel);
   });
 
-  const grouped = new Map<string, Map<string, File>>();
+  const grouped = new Map<
+    string,
+    { files: Map<string, File>; folderGroup?: string; leafName: string }
+  >();
+  // First pass: check which top-level subfolders directly contain executables or game.json
+  const topLevelHasDirectGame = new Set<string>();
+  if (!hasRootExec) {
+    for (const file of files) {
+      const fullRel: string = (file as any).webkitRelativePath || file.name;
+      const parts = fullRel.split("/").filter(Boolean);
+      if (parts.some((p) => p.startsWith("."))) continue;
+      if (parts.length === 3) {
+        const fileName = parts[2];
+        if (fileName.toLowerCase() === "game.json" || isExecutable(fileName)) {
+          topLevelHasDirectGame.add(parts[1]);
+        }
+      }
+    }
+  }
+
   for (const file of files) {
     const fullRel: string = (file as any).webkitRelativePath || file.name;
     const parts = fullRel.split("/").filter(Boolean);
@@ -488,27 +544,39 @@ export async function scanFileListForGames(fileList: FileList): Promise<{
     if (hasRootExec) {
       const relPath = parts.slice(1).join("/");
       if (!relPath) continue;
-      let map = grouped.get(rootName);
-      if (!map) {
-        map = new Map();
-        grouped.set(rootName, map);
+      let entry = grouped.get(rootName);
+      if (!entry) {
+        entry = { files: new Map(), leafName: rootName };
+        grouped.set(rootName, entry);
       }
-      map.set(relPath, file);
-    } else {
-      if (parts.length < 3) continue;
-      const gameId = parts[1];
-      const relPath = parts.slice(2).join("/");
-      let map = grouped.get(gameId);
-      if (!map) {
-        map = new Map();
-        grouped.set(gameId, map);
+      entry.files.set(relPath, file);
+    } else if (parts.length >= 3) {
+      const topDir = parts[1];
+      if (topLevelHasDirectGame.has(topDir)) {
+        const relPath = parts.slice(2).join("/");
+        let entry = grouped.get(topDir);
+        if (!entry) {
+          entry = { files: new Map(), leafName: topDir };
+          grouped.set(topDir, entry);
+        }
+        entry.files.set(relPath, file);
+      } else if (parts.length >= 4) {
+        // Parent group folder: root/<group>/<game>/<files...>
+        const subDir = parts[2];
+        const gameId = `${topDir}/${subDir}`;
+        const relPath = parts.slice(3).join("/");
+        let entry = grouped.get(gameId);
+        if (!entry) {
+          entry = { files: new Map(), folderGroup: topDir, leafName: subDir };
+          grouped.set(gameId, entry);
+        }
+        entry.files.set(relPath, file);
       }
-      map.set(relPath, file);
     }
   }
 
   const games: Array<GameConfig & { _order: number }> = [];
-  for (const [id, fileMap] of grouped.entries()) {
+  for (const [id, { files: fileMap, folderGroup, leafName }] of grouped.entries()) {
     const allPaths = Array.from(fileMap.keys());
     let customMeta: Record<string, any> = {};
     const metaKey = allPaths.find((p) => p.toLowerCase() === "game.json");
@@ -540,7 +608,7 @@ export async function scanFileListForGames(fileList: FileList): Promise<{
       (e) => !INTERNAL_DRIVERS.has(getBaseName(e).toUpperCase()),
     );
     const executables = userExecs.length > 0 ? userExecs : rawExecs;
-    const preset = PRESET_METADATA[id] || {};
+    const preset = PRESET_METADATA[leafName] || {};
     const meta = { ...preset, ...customMeta };
     const entry = meta.entry || pickDefaultEntry(executables);
     const orderedExecs = [
@@ -553,7 +621,7 @@ export async function scanFileListForGames(fileList: FileList): Promise<{
 
     games.push({
       id,
-      title: meta.title || id,
+      title: meta.title || leafName,
       originalTitle: meta.originalTitle,
       version: meta.version,
       releaseYear: meta.releaseYear,
@@ -568,7 +636,7 @@ export async function scanFileListForGames(fileList: FileList): Promise<{
       useMouse: meta.useMouse,
       coverImage,
       badge: meta.badge || "로컬 폴더",
-      group: meta.group,
+      group: meta.group || folderGroup,
       category: meta.category,
       sourceType: "browser-dir",
       localPath: `${rootName}/${id}`,
