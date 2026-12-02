@@ -274,6 +274,34 @@ export function Game({ game, onExit }: GameProps) {
       game.id.toLowerCase().includes("prince") ||
       game.entry.toUpperCase() === "KOEI.COM",
   );
+  const [isPointerLocked, setIsPointerLocked] = useState(false);
+  const [mouseSens, setMouseSens] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("web-dosbox-mouse-sens"));
+      return Number.isFinite(saved) && saved > 0 ? saved : 1;
+    } catch {
+      return 1;
+    }
+  });
+
+  useEffect(() => {
+    (window as any).__DOSBOX_MOUSE_SENS__ = mouseSens;
+    try {
+      localStorage.setItem("web-dosbox-mouse-sens", String(mouseSens));
+    } catch {
+      // Ignore storage error
+    }
+  }, [mouseSens]);
+
+  useEffect(() => {
+    const onPointerLockChange = () => {
+      setIsPointerLocked(document.pointerLockElement === canvas.current);
+    };
+    document.addEventListener("pointerlockchange", onPointerLockChange);
+    return () => {
+      document.removeEventListener("pointerlockchange", onPointerLockChange);
+    };
+  }, []);
 
   const screen = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -835,6 +863,24 @@ export function Game({ game, onExit }: GameProps) {
     }
   }, [game.id, isBrowserDir, isLocalDir]);
 
+  const togglePointerLock = useCallback(() => {
+    if (!canvas.current) return;
+    if (document.pointerLockElement === canvas.current) {
+      document.exitPointerLock?.();
+    } else {
+      canvas.current.requestPointerLock?.();
+      setToastMessage("마우스 커서 잠금 ON (ESC로 해제)");
+    }
+  }, []);
+
+  const cycleMouseSensitivity = useCallback(() => {
+    const steps = [0.5, 0.75, 1, 1.5, 2];
+    const idx = steps.indexOf(mouseSens);
+    const next = steps[(idx + 1) % steps.length];
+    setMouseSens(next);
+    setToastMessage(`마우스 감도: ${next}x`);
+  }, [mouseSens]);
+
   const toggleKeyboard = useCallback(() => {
     setEnabledToggleKeyboard(!enabledToggleKeyboard);
   }, [enabledToggleKeyboard]);
@@ -898,6 +944,22 @@ export function Game({ game, onExit }: GameProps) {
           </div>
 
           <div class="flex flex-row items-center gap-1 landscape:flex-col">
+            <button
+              type="button"
+              class={`game__header__item px-2 text-[11px] font-mono ${isPointerLocked ? "text-emerald-300 bg-emerald-500/20" : "text-gray-300"}`}
+              title="마우스 커서 잠금 (DOS 커서만 단독 제어, ESC로 해제)"
+              onClick={togglePointerLock}
+            >
+              {isPointerLocked ? "🔒" : "🖱️"}
+            </button>
+            <button
+              type="button"
+              class="game__header__item px-1.5 text-[11px] font-mono text-sky-300"
+              title="마우스/터치패드 감도 변경 (0.5x ~ 2x)"
+              onClick={cycleMouseSensitivity}
+            >
+              {mouseSens}x
+            </button>
             <button
               type="button"
               class={`game__header__item px-2 text-[11px] font-mono ${enabledTenkeyless ? "text-amber-300" : "game__header__item--disabled"}`}

@@ -22,7 +22,20 @@ export default defineConfig({
           src: "node_modules/js-dos/dist/wdosbox.js",
           dest: "static/js-dos",
           transform: (content) =>
-            content.replace("gamepads[i]!==undefined", "Boolean(gamepads[i])"),
+            content
+              .replace("gamepads[i]!==undefined", "Boolean(gamepads[i])")
+              .replace(
+                'if(Browser.pointerLock){if(event.type!="mousemove"&&"mozMovementX"in event){Browser.mouseMovementX=Browser.mouseMovementY=0}else{Browser.mouseMovementX=Browser.getMovementX(event);Browser.mouseMovementY=Browser.getMovementY(event)}if(typeof SDL!="undefined"){Browser.mouseX=SDL.mouseX+Browser.mouseMovementX;Browser.mouseY=SDL.mouseY+Browser.mouseMovementY}else{Browser.mouseX+=Browser.mouseMovementX;Browser.mouseY+=Browser.mouseMovementY}}',
+                'if(Browser.pointerLock){if(event.type!="mousemove"){Browser.mouseMovementX=Browser.mouseMovementY=0}else{var _s=window.__DOSBOX_MOUSE_SENS__||1;Browser._plRemX=(Browser._plRemX||0)+Browser.getMovementX(event)*_s;Browser._plRemY=(Browser._plRemY||0)+Browser.getMovementY(event)*_s;Browser.mouseMovementX=Math.trunc(Browser._plRemX);Browser.mouseMovementY=Math.trunc(Browser._plRemY);Browser._plRemX-=Browser.mouseMovementX;Browser._plRemY-=Browser.mouseMovementY}var _cw=Module["canvas"].width||640,_ch=Module["canvas"].height||400;Browser.mouseX=Math.max(0,Math.min(_cw,(isFinite(Browser.mouseX)?Browser.mouseX:_cw/2)+Browser.mouseMovementX));Browser.mouseY=Math.max(0,Math.min(_ch,(isFinite(Browser.mouseY)?Browser.mouseY:_ch/2)+Browser.mouseMovementY))}',
+              )
+              .replace(
+                "var x=event.pageX-(scrollX+rect.left);var y=event.pageY-(scrollY+rect.top);x=x*(cw/rect.width);y=y*(ch/rect.height);Browser.mouseMovementX=x-Browser.mouseX;Browser.mouseMovementY=y-Browser.mouseY;Browser.mouseX=x;Browser.mouseY=y",
+                'var _rawX=(event.pageX-(scrollX+rect.left))*(cw/rect.width);var _rawY=(event.pageY-(scrollY+rect.top))*(ch/rect.height);var x=Math.max(0,Math.min(cw,Math.round(_rawX)));var y=Math.max(0,Math.min(ch,Math.round(_rawY)));var _s=window.__DOSBOX_MOUSE_SENS__||1;if(event.type==="mousemove"){var _dx=(Browser._lastRawX===undefined?0:_rawX-Browser._lastRawX)*_s;var _dy=(Browser._lastRawY===undefined?0:_rawY-Browser._lastRawY)*_s;Browser._lastRawX=_rawX;Browser._lastRawY=_rawY;Browser._remX=(Browser._remX||0)+_dx;Browser._remY=(Browser._remY||0)+_dy;Browser.mouseMovementX=Math.trunc(Browser._remX);Browser.mouseMovementY=Math.trunc(Browser._remY);Browser._remX-=Browser.mouseMovementX;Browser._remY-=Browser.mouseMovementY}else{Browser._lastRawX=_rawX;Browser._lastRawY=_rawY;Browser.mouseMovementX=0;Browser.mouseMovementY=0}Browser.mouseX=x;Browser.mouseY=y',
+              )
+              .replace(
+                'case"mouseout":for(var i=0;i<3;i++){',
+                'case"mouseout":Browser._lastRawX=Browser._lastRawY=undefined;for(var i=0;i<3;i++){',
+              ),
         },
         {
           src: "node_modules/js-dos/dist/js-dos.js",
@@ -31,7 +44,7 @@ export default defineConfig({
             content
               .replace("pcspeaker=true", "pcspeaker=false")
               .replace("joysticktype=auto", "joysticktype=none")
-              .replace("js-dos-cache (", "js-dos-cache-v3 ("),
+              .replace("js-dos-cache (", "js-dos-cache-v4 ("),
         },
       ],
     }),
