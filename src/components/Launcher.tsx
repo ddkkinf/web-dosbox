@@ -564,7 +564,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
               onClick={() => setGroupVariants(!groupVariants)}
               title="대항해시대2 등 패치/모드 버전을 하나의 카드로 묶거나 펼쳐서 봅니다"
             >
-              <span>{groupVariants ? "🗂️ 패치/모드 묶어보기 중" : "📑 개별 카드로 보기 중"}</span>
+              <span>{groupVariants ? "🗂️ 폴더별 묶어보기 중" : "📑 개별 카드로 보기 중"}</span>
             </button>
           </div>
 
@@ -718,7 +718,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                       {isGrouped && (
                         <div class="my-2 p-2 rounded-lg bg-gray-950/80 border border-amber-500/30">
                           <label class="block text-[10px] font-mono text-amber-300/90 mb-1">
-                            버전 / 패치 모드 선택 ({variants.length}종)
+                            시리즈 / 버전 선택 ({variants.length}종)
                           </label>
                           <select
                             value={game.id}
