@@ -30,7 +30,7 @@ export default defineConfig({
               )
               .replace(
                 "var x=event.pageX-(scrollX+rect.left);var y=event.pageY-(scrollY+rect.top);x=x*(cw/rect.width);y=y*(ch/rect.height);Browser.mouseMovementX=x-Browser.mouseX;Browser.mouseMovementY=y-Browser.mouseY;Browser.mouseX=x;Browser.mouseY=y",
-                'var _rawX=(event.pageX-(scrollX+rect.left))*(cw/rect.width);var _rawY=(event.pageY-(scrollY+rect.top))*(ch/rect.height);var x=Math.max(0,Math.min(cw,Math.round(_rawX)));var y=Math.max(0,Math.min(ch,Math.round(_rawY)));var _s=window.__DOSBOX_MOUSE_SENS__||1;if(event.type==="mousemove"){var _dx=(Browser._lastRawX===undefined?0:_rawX-Browser._lastRawX)*_s;var _dy=(Browser._lastRawY===undefined?0:_rawY-Browser._lastRawY)*_s;Browser._lastRawX=_rawX;Browser._lastRawY=_rawY;Browser._remX=(Browser._remX||0)+_dx;Browser._remY=(Browser._remY||0)+_dy;Browser.mouseMovementX=Math.trunc(Browser._remX);Browser.mouseMovementY=Math.trunc(Browser._remY);Browser._remX-=Browser.mouseMovementX;Browser._remY-=Browser.mouseMovementY}else{Browser._lastRawX=_rawX;Browser._lastRawY=_rawY;Browser.mouseMovementX=0;Browser.mouseMovementY=0}Browser.mouseX=x;Browser.mouseY=y',
+                'var _rawX=(event.pageX-(scrollX+rect.left))*(cw/rect.width);var _rawY=(event.pageY-(scrollY+rect.top))*(ch/rect.height);var _ys=window.__DOSBOX_MOUSE_Y_SCALE__||1;var x=Math.max(0,Math.min(cw,Math.round(_rawX)));var y=Math.max(0,Math.min(ch,Math.round(_rawY*_ys)));var _s=window.__DOSBOX_MOUSE_SENS__||1;if(event.type==="mousemove"){var _dx=(Browser._lastRawX===undefined?0:_rawX-Browser._lastRawX)*_s;var _dy=(Browser._lastRawY===undefined?0:_rawY-Browser._lastRawY)*_s;Browser._lastRawX=_rawX;Browser._lastRawY=_rawY;Browser._remX=(Browser._remX||0)+_dx;Browser._remY=(Browser._remY||0)+_dy;Browser.mouseMovementX=Math.trunc(Browser._remX);Browser.mouseMovementY=Math.trunc(Browser._remY);Browser._remX-=Browser.mouseMovementX;Browser._remY-=Browser.mouseMovementY}else{Browser._lastRawX=_rawX;Browser._lastRawY=_rawY;Browser.mouseMovementX=0;Browser.mouseMovementY=0}Browser.mouseX=x;Browser.mouseY=y',
               )
               .replace(
                 'case"mouseout":for(var i=0;i<3;i++){',
@@ -44,7 +44,7 @@ export default defineConfig({
             content
               .replace("pcspeaker=true", "pcspeaker=false")
               .replace("joysticktype=auto", "joysticktype=none")
-              .replace("js-dos-cache (", "js-dos-cache-v4 ("),
+              .replace("js-dos-cache (", "js-dos-cache-v5 ("),
         },
       ],
     }),

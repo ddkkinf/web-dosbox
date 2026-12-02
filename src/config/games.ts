@@ -19,6 +19,7 @@ export interface GameConfig {
   saveFile?: string; // e.g. 'KOUKAI2.DAT'
   cycles?: number | string;
   useMouse?: boolean;
+  mouseYScale?: number;
   coverImage?: string;
   badge?: string;
   group?: string;

@@ -2,7 +2,7 @@
 import { once, load } from "nano-loader";
 
 const baseUrl = import.meta.env.BASE_URL || "./";
-const loadJsDos = once(() => load(`${baseUrl}static/js-dos/js-dos.js?v=4`));
+const loadJsDos = once(() => load(`${baseUrl}static/js-dos/js-dos.js?v=5`));
 
 export interface CreateDosOptions {
   cycles?: number | string;

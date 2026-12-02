@@ -16,6 +16,7 @@ export interface LocalGameMeta {
   saveFile?: string;
   cycles?: number | string;
   useMouse?: boolean;
+  mouseYScale?: number;
   coverImage?: string;
   badge?: string;
   group?: string;
@@ -38,6 +39,7 @@ export interface LocalGameResponseItem {
   saveFile?: string;
   cycles?: number | string;
   useMouse?: boolean;
+  mouseYScale?: number;
   coverImage?: string;
   badge?: string;
   group?: string;
@@ -409,6 +411,7 @@ export function localGamesPlugin(customGamesDir?: string): Plugin {
       saveFile,
       cycles: meta.cycles,
       useMouse: meta.useMouse,
+      mouseYScale: meta.mouseYScale,
       coverImage,
       badge: meta.badge || "로컬 폴더",
       group: meta.group || folderGroup,

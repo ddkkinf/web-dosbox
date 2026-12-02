@@ -293,9 +293,37 @@ export function Game({ game, onExit }: GameProps) {
     }
   }, [mouseSens]);
 
+  const dosMouseLockedRef = useRef(false);
+
   useEffect(() => {
+    const isHighReward = game.id.toLowerCase().includes("high_reward");
+    (window as any).__DOSBOX_MOUSE_Y_SCALE__ =
+      game.mouseYScale ?? (isHighReward ? 480 / 440 : 1);
+    return () => {
+      (window as any).__DOSBOX_MOUSE_Y_SCALE__ = 1;
+    };
+  }, [game.id, game.mouseYScale]);
+
+  useEffect(() => {
+    const toggleDosMouseCapture = () => {
+      // Send Ctrl+F10 to toggle DOSBox internal sdl.mouse.locked (relative vs absolute mode)
+      const ctrlDown = createKeyboardEvent("keydown", 17, 1);
+      const f10Down = createKeyboardEvent("keydown", 121, 0);
+      const f10Up = createKeyboardEvent("keyup", 121, 0);
+      const ctrlUp = createKeyboardEvent("keyup", 17, 1);
+      keydownHandlers.current.forEach((h) => h(ctrlDown));
+      keydownHandlers.current.forEach((h) => h(f10Down));
+      keyupHandlers.current.forEach((h) => h(f10Up));
+      keyupHandlers.current.forEach((h) => h(ctrlUp));
+    };
+
     const onPointerLockChange = () => {
-      setIsPointerLocked(document.pointerLockElement === canvas.current);
+      const locked = document.pointerLockElement === canvas.current;
+      setIsPointerLocked(locked);
+      if (locked !== dosMouseLockedRef.current && keydownHandlers.current.length > 0) {
+        dosMouseLockedRef.current = locked;
+        toggleDosMouseCapture();
+      }
     };
     document.addEventListener("pointerlockchange", onPointerLockChange);
     return () => {
