@@ -18,6 +18,7 @@ export interface LocalGameMeta {
   useMouse?: boolean;
   coverImage?: string;
   badge?: string;
+  group?: string;
   category?: string;
   order?: number;
 }
@@ -39,6 +40,7 @@ export interface LocalGameResponseItem {
   useMouse?: boolean;
   coverImage?: string;
   badge?: string;
+  group?: string;
   category?: string;
   sourceType: "local-dir" | "local-zip";
   localPath: string;
@@ -384,6 +386,7 @@ export function localGamesPlugin(customGamesDir?: string): Plugin {
           useMouse: meta.useMouse,
           coverImage,
           badge: meta.badge || "로컬 폴더",
+          group: meta.group,
           category: meta.category,
           sourceType: "local-dir",
           localPath: formatDisplayPath(fullPath),

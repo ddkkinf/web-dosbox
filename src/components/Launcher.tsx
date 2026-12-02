@@ -214,7 +214,10 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     });
   }, [games, searchQuery, selectedCategory]);
 
-  // Group variants (e.g. water2 + water2_*) into a single card with a variant selector
+  // Group variants (original + patches/mods) into a single card automatically:
+  // 1) Explicit `game.group` in game.json
+  // 2) Folder naming convention: `<base>` + `<base>_<variant>` (e.g. water2 + water2_*, eiketsuden + eiketsuden_*)
+  // 3) Shared base title before `:` or `(` (e.g. "삼국지 영걸전 (원본)" & "삼국지 영걸전: 돗으모드")
   const displayGroups = useMemo(() => {
     if (!groupVariants) {
       return filteredGames.map((g) => ({
@@ -223,12 +226,53 @@ export function Launcher({ onSelectGame }: LauncherProps) {
       }));
     }
 
+    const idSet = new Set(filteredGames.map((g) => g.id.toLowerCase()));
+    const normalizeBaseTitle = (title: string): string =>
+      title
+        .split(/[:(（]/)[0]
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, " ");
+
+    const titleCounts = new Map<string, number>();
+    for (const g of filteredGames) {
+      const base = normalizeBaseTitle(g.title);
+      if (base) {
+        titleCounts.set(base, (titleCounts.get(base) ?? 0) + 1);
+      }
+    }
+
+    const resolveGroupKey = (game: GameConfig): string => {
+      if (game.group && game.group.trim()) {
+        return `group:${game.group.trim().toLowerCase()}`;
+      }
+      const lowerId = game.id.toLowerCase();
+      const underscoreIdx = lowerId.indexOf("_");
+      if (underscoreIdx > 0) {
+        const prefix = lowerId.slice(0, underscoreIdx);
+        if (idSet.has(prefix)) {
+          return `prefix:${prefix}`;
+        }
+      } else {
+        const hasChildVariant = filteredGames.some((other) =>
+          other.id.toLowerCase().startsWith(`${lowerId}_`),
+        );
+        if (hasChildVariant) {
+          return `prefix:${lowerId}`;
+        }
+      }
+      const baseTitle = normalizeBaseTitle(game.title);
+      if (baseTitle && (titleCounts.get(baseTitle) ?? 0) > 1) {
+        return `title:${baseTitle}`;
+      }
+      return game.id;
+    };
+
     const groups: Array<{ groupKey: string; variants: GameConfig[] }> = [];
     const groupMap = new Map<string, GameConfig[]>();
 
     for (const game of filteredGames) {
-      const isWater2 = game.id === "water2" || game.id.startsWith("water2_");
-      const key = isWater2 ? "water2_group" : game.id;
+      const key = resolveGroupKey(game);
       let list = groupMap.get(key);
       if (!list) {
         list = [];

@@ -21,6 +21,7 @@ export interface GameConfig {
   useMouse?: boolean;
   coverImage?: string;
   badge?: string;
+  group?: string;
   category?: string;
   sourceType?: GameSourceType;
   localPath?: string;
