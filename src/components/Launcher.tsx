@@ -2,7 +2,9 @@ import fileDialog from "file-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { GameConfig, fetchLocalGames } from "../config/games";
 import {
+  clearCachedBrowserSession,
   clearPersistedRootDirHandle,
+  getCachedBrowserSession,
   hasFileSystemAccessApi,
   loadPersistedRootDirHandle,
   scanDirectoryHandleForGames,
@@ -14,9 +16,12 @@ export interface LauncherProps {
 }
 
 export function Launcher({ onSelectGame }: LauncherProps) {
-  const [games, setGames] = useState<GameConfig[]>([]);
-  const [displayDir, setDisplayDir] = useState<string>("~/games/dos-box");
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const initialSession = getCachedBrowserSession();
+  const [games, setGames] = useState<GameConfig[]>(initialSession?.games ?? []);
+  const [displayDir, setDisplayDir] = useState<string>(
+    initialSession ? `로컬 폴더: ${initialSession.displayDir}` : "~/games/dos-box",
+  );
+  const [isLoading, setIsLoading] = useState<boolean>(!initialSession);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [entryOverrides, setEntryOverrides] = useState<Record<string, string>>({});
   const [selectedVariantIds, setSelectedVariantIds] = useState<Record<string, string>>({});
@@ -30,24 +35,50 @@ export function Launcher({ onSelectGame }: LauncherProps) {
   const [customTitle, setCustomTitle] = useState("");
   const [showCustomModal, setShowCustomModal] = useState(false);
   const [showGuideModal, setShowGuideModal] = useState(false);
-  const [activeRootHandle, setActiveRootHandle] = useState<any | null>(null);
+  const [activeRootHandle, setActiveRootHandle] = useState<any | null>(
+    initialSession?.rootHandle ?? null,
+  );
   const [savedHandlePrompt, setSavedHandlePrompt] = useState<any | null>(null);
-  const [isUsingBrowserDir, setIsUsingBrowserDir] = useState<boolean>(false);
+  const [isUsingBrowserDir, setIsUsingBrowserDir] = useState<boolean>(
+    Boolean(initialSession),
+  );
   const [isStaticHost, setIsStaticHost] = useState<boolean>(false);
   const dirInputRef = useRef<HTMLInputElement>(null);
 
-  const loadGames = useCallback(async () => {
+  const scanHandleAndApply = useCallback(async (handle: any) => {
     setIsLoading(true);
     setLoadError(null);
     try {
-      if (activeRootHandle) {
-        const scanned = await scanDirectoryHandleForGames(activeRootHandle);
-        setGames(scanned.games);
-        setDisplayDir(`로컬 폴더: ${scanned.displayDir}`);
-        setIsUsingBrowserDir(true);
-        return;
+      const scanned = await scanDirectoryHandleForGames(handle);
+      setActiveRootHandle(handle);
+      setSavedHandlePrompt(null);
+      setGames(scanned.games);
+      setDisplayDir(`로컬 폴더: ${scanned.displayDir}`);
+      setIsUsingBrowserDir(true);
+      if (scanned.games.length === 0) {
+        setLoadError(
+          `선택한 '${handle.name}' 폴더 안에서 DOS 실행 파일(.EXE/.COM/.BAT)을 찾지 못했습니다.`,
+        );
       }
+    } catch (err) {
+      setLoadError(
+        err instanceof Error
+          ? err.message
+          : "로컬 폴더를 스캔하는 중 오류가 발생했습니다.",
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
 
+  const loadGames = useCallback(async () => {
+    if (activeRootHandle) {
+      await scanHandleAndApply(activeRootHandle);
+      return;
+    }
+    setIsLoading(true);
+    setLoadError(null);
+    try {
       const data = await fetchLocalGames();
       setGames(data.games);
       setDisplayDir(data.displayDir || "~/games/dos-box");
@@ -62,33 +93,51 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     } finally {
       setIsLoading(false);
     }
-  }, [activeRootHandle]);
+  }, [activeRootHandle, scanHandleAndApply]);
 
-  useEffect(() => {
-    loadGames();
-  }, [loadGames]);
-
-  // Check if a previously selected local directory handle is stored in IndexedDB
+  // Unified initial boot: reuse in-memory session or restore persisted IndexedDB handle without flashing
   useEffect(() => {
     let mounted = true;
     (async () => {
-      if (!hasFileSystemAccessApi()) return;
-      const persisted = await loadPersistedRootDirHandle();
-      if (!persisted || !mounted) return;
-      try {
-        const perm = await persisted.queryPermission?.({ mode: "readwrite" });
-        if (perm === "granted") {
-          setActiveRootHandle(persisted);
-        } else {
-          setSavedHandlePrompt(persisted);
-        }
-      } catch {
-        // Ignore queryPermission error
+      const cached = getCachedBrowserSession();
+      if (cached) {
+        // Still detect whether we are on a static host in background
+        const probe = await fetchLocalGames();
+        if (mounted) setIsStaticHost(Boolean(probe.isStaticHost));
+        return;
       }
+
+      if (hasFileSystemAccessApi()) {
+        const persisted = await loadPersistedRootDirHandle();
+        if (persisted && mounted) {
+          try {
+            const rwPerm = await persisted.queryPermission?.({
+              mode: "readwrite",
+            });
+            const rPerm =
+              rwPerm === "granted"
+                ? "granted"
+                : await persisted.queryPermission?.({ mode: "read" });
+            if (rwPerm === "granted" || rPerm === "granted") {
+              const probe = await fetchLocalGames();
+              if (mounted) setIsStaticHost(Boolean(probe.isStaticHost));
+              await scanHandleAndApply(persisted);
+              return;
+            }
+            setSavedHandlePrompt(persisted);
+          } catch {
+            // Ignore queryPermission error
+          }
+        }
+      }
+
+      if (!mounted) return;
+      await loadGames();
     })();
     return () => {
       mounted = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handlePickLocalFolder = useCallback(async () => {
@@ -99,18 +148,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
           id: "dosbox-games",
           mode: "readwrite",
         });
-        setIsLoading(true);
-        const scanned = await scanDirectoryHandleForGames(handle);
-        setActiveRootHandle(handle);
-        setSavedHandlePrompt(null);
-        setGames(scanned.games);
-        setDisplayDir(`로컬 폴더: ${scanned.displayDir}`);
-        setIsUsingBrowserDir(true);
-        if (scanned.games.length === 0) {
-          setLoadError(
-            `선택한 '${handle.name}' 폴더 안에서 DOS 실행 파일(.EXE/.COM/.BAT)을 찾지 못했습니다.`,
-          );
-        }
+        await scanHandleAndApply(handle);
       } catch (err: any) {
         if (err?.name !== "AbortError") {
           setLoadError(
@@ -119,13 +157,11 @@ export function Launcher({ onSelectGame }: LauncherProps) {
               : "로컬 폴더를 여는 중 오류가 발생했습니다.",
           );
         }
-      } finally {
-        setIsLoading(false);
       }
     } else {
       dirInputRef.current?.click();
     }
-  }, []);
+  }, [scanHandleAndApply]);
 
   const handleReconnectSavedFolder = useCallback(async () => {
     if (!savedHandlePrompt) return;
@@ -134,19 +170,28 @@ export function Launcher({ onSelectGame }: LauncherProps) {
         mode: "readwrite",
       });
       if (perm === "granted") {
-        setActiveRootHandle(savedHandlePrompt);
-        setSavedHandlePrompt(null);
+        await scanHandleAndApply(savedHandlePrompt);
       }
     } catch (err) {
       console.error("Permission request failed:", err);
     }
-  }, [savedHandlePrompt]);
+  }, [savedHandlePrompt, scanHandleAndApply]);
 
   const handleResetToDefaultCatalog = useCallback(async () => {
+    clearCachedBrowserSession();
     await clearPersistedRootDirHandle();
     setActiveRootHandle(null);
     setSavedHandlePrompt(null);
     setIsUsingBrowserDir(false);
+    setIsLoading(true);
+    try {
+      const data = await fetchLocalGames();
+      setGames(data.games);
+      setDisplayDir(data.displayDir || "~/games/dos-box");
+      setIsStaticHost(Boolean(data.isStaticHost));
+    } finally {
+      setIsLoading(false);
+    }
   }, []);
 
   const handleFallbackDirInput = useCallback(
@@ -435,7 +480,9 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                 <code class="font-mono text-amber-300 font-bold">
                   {savedHandlePrompt.name}
                 </code>
-                )가 있습니다. 다시 연결하면 로컬 세이브 파일과 직접 동기화됩니다.
+                )가 기억되어 있습니다. 권한 팝업에서{" "}
+                <strong class="text-amber-300">&quot;방문할 때마다 허용&quot;</strong>을 선택하면
+                새로고침해도 풀리지 않습니다.
               </span>
             </div>
             <div class="flex items-center gap-2">

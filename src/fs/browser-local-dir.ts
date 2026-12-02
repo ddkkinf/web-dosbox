@@ -239,6 +239,21 @@ const gameDirHandles = new Map<string, any>();
 // Fallback in-memory file map for browsers using <input webkitdirectory>
 const fallbackGameFiles = new Map<string, Map<string, File>>();
 
+// In-memory session cache so returning from a game to Launcher never drops or re-scans the folder
+let cachedBrowserSession: {
+  rootHandle: any | null;
+  displayDir: string;
+  games: GameConfig[];
+} | null = null;
+
+export function getCachedBrowserSession() {
+  return cachedBrowserSession;
+}
+
+export function clearCachedBrowserSession() {
+  cachedBrowserSession = null;
+}
+
 export function hasFileSystemAccessApi(): boolean {
   return typeof window !== "undefined" && "showDirectoryPicker" in window;
 }
@@ -486,9 +501,16 @@ export async function scanDirectoryHandleForGames(rootHandle: any): Promise<{
 
   await savePersistedRootDirHandle(rootHandle);
 
+  const cleanGames = games.map(({ _order, ...rest }) => rest);
+  cachedBrowserSession = {
+    rootHandle,
+    displayDir: rootHandle.name,
+    games: cleanGames,
+  };
+
   return {
     displayDir: rootHandle.name,
-    games: games.map(({ _order, ...rest }) => rest),
+    games: cleanGames,
   };
 }
 
@@ -651,9 +673,16 @@ export async function scanFileListForGames(fileList: FileList): Promise<{
     return a.title.localeCompare(b.title, "ko");
   });
 
+  const cleanGames = games.map(({ _order, ...rest }) => rest);
+  cachedBrowserSession = {
+    rootHandle: null,
+    displayDir: rootName,
+    games: cleanGames,
+  };
+
   return {
     displayDir: rootName,
-    games: games.map(({ _order, ...rest }) => rest),
+    games: cleanGames,
   };
 }
 
