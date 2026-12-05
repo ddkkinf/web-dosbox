@@ -38,20 +38,31 @@ export function Launcher({ onSelectGame }: LauncherProps) {
   const [activeRootHandle, setActiveRootHandle] = useState<any | null>(
     initialSession?.rootHandle ?? null,
   );
-  const [savedHandlePrompt, setSavedHandlePrompt] = useState<any | null>(null);
+  const [pendingReconnectHandle, setPendingReconnectHandle] = useState<any | null>(
+    null,
+  );
   const [isUsingBrowserDir, setIsUsingBrowserDir] = useState<boolean>(
     Boolean(initialSession),
   );
   const [isStaticHost, setIsStaticHost] = useState<boolean>(false);
   const dirInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const scanHandleAndApply = useCallback(async (handle: any) => {
     setIsLoading(true);
     setLoadError(null);
     try {
       const scanned = await scanDirectoryHandleForGames(handle);
+      if (!mountedRef.current) return;
       setActiveRootHandle(handle);
-      setSavedHandlePrompt(null);
+      setPendingReconnectHandle(null);
       setGames(scanned.games);
       setDisplayDir(`로컬 폴더: ${scanned.displayDir}`);
       setIsUsingBrowserDir(true);
@@ -60,14 +71,20 @@ export function Launcher({ onSelectGame }: LauncherProps) {
           `선택한 '${handle.name}' 폴더 안에서 DOS 실행 파일(.EXE/.COM/.BAT)을 찾지 못했습니다.`,
         );
       }
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.name === "NotFoundError") {
+        await clearPersistedRootDirHandle();
+      }
+      if (!mountedRef.current) return;
       setLoadError(
         err instanceof Error
           ? err.message
           : "로컬 폴더를 스캔하는 중 오류가 발생했습니다.",
       );
     } finally {
-      setIsLoading(false);
+      if (mountedRef.current) {
+        setIsLoading(false);
+      }
     }
   }, []);
 
@@ -95,7 +112,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     }
   }, [activeRootHandle, scanHandleAndApply]);
 
-  // Unified initial boot: reuse in-memory session or restore persisted IndexedDB handle without flashing
+  // Unified initial boot: reuse in-memory session or immediately try connecting persisted IndexedDB handle
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -124,9 +141,33 @@ export function Launcher({ onSelectGame }: LauncherProps) {
               await scanHandleAndApply(persisted);
               return;
             }
-            setSavedHandlePrompt(persisted);
+
+            if (
+              rwPerm !== "denied" &&
+              typeof persisted.requestPermission === "function"
+            ) {
+              try {
+                const requested = await persisted.requestPermission({
+                  mode: "readwrite",
+                });
+                if (requested === "granted" && mounted) {
+                  const probe = await fetchLocalGames();
+                  if (mounted) setIsStaticHost(Boolean(probe.isStaticHost));
+                  await scanHandleAndApply(persisted);
+                  return;
+                }
+              } catch (err: any) {
+                if (
+                  mounted &&
+                  (err?.name === "SecurityError" ||
+                    err?.name === "NotAllowedError")
+                ) {
+                  setPendingReconnectHandle(persisted);
+                }
+              }
+            }
           } catch {
-            // Ignore queryPermission error
+            // Ignore permission check errors
           }
         }
       }
@@ -139,6 +180,67 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // If browser requires a user gesture before showing the permission prompt,
+  // automatically retry connecting on the very first click/key press anywhere.
+  useEffect(() => {
+    if (!pendingReconnectHandle) return;
+    let active = true;
+
+    const cleanup = () => {
+      window.removeEventListener("click", onClick, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+
+    const triggerReconnect = () => {
+      if (!active) return;
+      active = false;
+      cleanup();
+      const handle = pendingReconnectHandle;
+      setPendingReconnectHandle(null);
+
+      // Call requestPermission synchronously within the user gesture handler
+      Promise.resolve(handle.requestPermission?.({ mode: "readwrite" }))
+        .then(async (perm) => {
+          if (perm === "granted" && mountedRef.current) {
+            await scanHandleAndApply(handle);
+          }
+        })
+        .catch(() => {
+          // Ignore permission request failure
+        });
+    };
+
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.("[data-skip-auto-reconnect]")) {
+        return;
+      }
+      triggerReconnect();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === "Shift" ||
+        e.key === "Control" ||
+        e.key === "Alt" ||
+        e.key === "Meta" ||
+        e.key === "Tab" ||
+        e.key === "Escape"
+      ) {
+        return;
+      }
+      triggerReconnect();
+    };
+
+    window.addEventListener("click", onClick, true);
+    window.addEventListener("keydown", onKeyDown, true);
+
+    return () => {
+      active = false;
+      cleanup();
+    };
+  }, [pendingReconnectHandle, scanHandleAndApply]);
 
   const handlePickLocalFolder = useCallback(async () => {
     setLoadError(null);
@@ -163,25 +265,11 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     }
   }, [scanHandleAndApply]);
 
-  const handleReconnectSavedFolder = useCallback(async () => {
-    if (!savedHandlePrompt) return;
-    try {
-      const perm = await savedHandlePrompt.requestPermission({
-        mode: "readwrite",
-      });
-      if (perm === "granted") {
-        await scanHandleAndApply(savedHandlePrompt);
-      }
-    } catch (err) {
-      console.error("Permission request failed:", err);
-    }
-  }, [savedHandlePrompt, scanHandleAndApply]);
-
   const handleResetToDefaultCatalog = useCallback(async () => {
     clearCachedBrowserSession();
     await clearPersistedRootDirHandle();
     setActiveRootHandle(null);
-    setSavedHandlePrompt(null);
+    setPendingReconnectHandle(null);
     setIsUsingBrowserDir(false);
     setIsLoading(true);
     try {
@@ -342,6 +430,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
               </span>
               <button
                 type="button"
+                data-skip-auto-reconnect="true"
                 onClick={handlePickLocalFolder}
                 class="px-2 py-0.5 text-[11px] font-mono rounded bg-gray-900 hover:bg-gray-800 text-emerald-300 border border-emerald-500/40 cursor-pointer transition-colors"
                 title="클릭하여 내 컴퓨터의 로컬 DOS 게임 폴더를 직접 선택합니다"
@@ -351,6 +440,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
               {isUsingBrowserDir && (
                 <button
                   type="button"
+                  data-skip-auto-reconnect="true"
                   onClick={handleResetToDefaultCatalog}
                   class="px-2 py-0.5 text-[10px] font-mono rounded bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700"
                   title={isStaticHost ? "현재 연결된 로컬 폴더 해제" : "기본 게임 목록으로 돌아가기"}
@@ -376,6 +466,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
         <div class="flex items-center gap-2 flex-wrap">
           <button
             type="button"
+            data-skip-auto-reconnect="true"
             class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-xs font-semibold transition-all shadow-sm"
             onClick={handlePickLocalFolder}
             title="내 컴퓨터의 로컬 게임 폴더(예: ~/games/dos-box)를 직접 선택하여 연결합니다"
@@ -446,6 +537,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
 
           <button
             type="button"
+            data-skip-auto-reconnect="true"
             class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-950/40 hover:bg-emerald-900/60 text-emerald-300 text-xs font-medium transition-all shadow-sm shadow-emerald-950"
             onClick={handlePickCustomZip}
             title="소장 중인 .zip 게임 파일을 직접 올려서 실행"
@@ -471,39 +563,6 @@ export function Launcher({ onSelectGame }: LauncherProps) {
 
       {/* Main Content Area */}
       <main class="launcher-main">
-        {savedHandlePrompt && !isUsingBrowserDir && (
-          <div class="mb-5 p-3.5 rounded-xl border border-amber-500/40 bg-amber-950/25 text-xs text-amber-200 flex items-center justify-between gap-3 flex-wrap">
-            <div class="flex items-center gap-2">
-              <span class="text-base">📂</span>
-              <span>
-                이전에 연결했던 로컬 게임 폴더(
-                <code class="font-mono text-amber-300 font-bold">
-                  {savedHandlePrompt.name}
-                </code>
-                )가 기억되어 있습니다. 권한 팝업에서{" "}
-                <strong class="text-amber-300">&quot;방문할 때마다 허용&quot;</strong>을 선택하면
-                새로고침해도 풀리지 않습니다.
-              </span>
-            </div>
-            <div class="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleReconnectSavedFolder}
-                class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-gray-950 font-bold transition-colors"
-              >
-                로컬 폴더 다시 연결
-              </button>
-              <button
-                type="button"
-                onClick={handleResetToDefaultCatalog}
-                class="px-2.5 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-300"
-              >
-                닫기
-              </button>
-            </div>
-          </div>
-        )}
-
         {/* Controls Bar: Search & Category Tabs */}
         <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 mb-6">
           <div class="flex items-center gap-1.5 p-1 bg-gray-900 border border-gray-800 rounded-lg flex-wrap">
@@ -806,44 +865,53 @@ export function Launcher({ onSelectGame }: LauncherProps) {
             </div>
 
             {filteredGames.length === 0 && (
-              <div class="text-center py-16 px-6 border border-dashed border-gray-800 rounded-xl bg-gray-900/30">
+              <div
+                class={`text-center py-16 px-6 border border-dashed border-gray-800 rounded-xl bg-gray-900/30 ${
+                  pendingReconnectHandle && games.length === 0 && isStaticHost && !isUsingBrowserDir
+                    ? "cursor-pointer hover:border-amber-500/50 transition-colors"
+                    : ""
+                }`}
+              >
                 {games.length === 0 ? (
                   <div class="max-w-md mx-auto space-y-4">
                     <div class="text-4xl">📂</div>
                     {isStaticHost && !isUsingBrowserDir ? (
                       <>
                         <p class="text-gray-200 text-base font-bold">
-                          내 컴퓨터의 DOS 게임 폴더를 연결해 주세요
+                          {pendingReconnectHandle
+                            ? `이전 폴더(${pendingReconnectHandle.name}) 연결 대기 중`
+                            : "내 컴퓨터의 DOS 게임 폴더를 연결해 주세요"}
                         </p>
                         <p class="text-gray-400 text-xs leading-relaxed">
-                          게임 파일과 세이브는 서버나 GitHub에 올라가지 않으며,
-                          브라우저에서 선택한 로컬 폴더(예:{" "}
-                          <code class="text-amber-300 font-mono">~/games/dos-box</code>)에서
-                          직접 읽고 저장합니다.
+                          {pendingReconnectHandle ? (
+                            <>
+                              브라우저 보안 정책으로 인해 화면 아무 곳이나 클릭하면{" "}
+                              <code class="text-amber-300 font-mono">
+                                {pendingReconnectHandle.name}
+                              </code>{" "}
+                              폴더 권한 확인 후 바로 연결됩니다. 원하시면 아래에서 다른 폴더로 바꿀 수 있습니다.
+                            </>
+                          ) : (
+                            <>
+                              게임 파일과 세이브는 서버나 GitHub에 올라가지 않으며,
+                              브라우저에서 선택한 로컬 폴더(예:{" "}
+                              <code class="text-amber-300 font-mono">~/games/dos-box</code>)에서
+                              직접 읽고 저장합니다.
+                            </>
+                          )}
                         </p>
                         <div class="flex items-center justify-center gap-2.5 flex-wrap pt-2">
-                          {savedHandlePrompt && (
-                            <button
-                              type="button"
-                              onClick={handleReconnectSavedFolder}
-                              class="px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-gray-950 text-xs font-bold transition-colors shadow-lg shadow-amber-950/50"
-                            >
-                              📂 이전 폴더({savedHandlePrompt.name}) 다시 연결
-                            </button>
-                          )}
                           <button
                             type="button"
+                            data-skip-auto-reconnect="true"
                             onClick={handlePickLocalFolder}
-                            class={`px-4 py-2.5 rounded-lg text-xs font-bold transition-colors ${
-                              savedHandlePrompt
-                                ? "bg-gray-800 hover:bg-gray-700 text-amber-300 border border-amber-500/40"
-                                : "bg-amber-500 hover:bg-amber-400 text-gray-950 shadow-lg shadow-amber-950/50"
-                            }`}
+                            class="px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-gray-950 text-xs font-bold transition-colors shadow-lg shadow-amber-950/50"
                           >
-                            📂 로컬 게임 폴더 선택하기
+                            📂 {pendingReconnectHandle ? "다른 로컬 폴더 선택" : "로컬 게임 폴더 선택하기"}
                           </button>
                           <button
                             type="button"
+                            data-skip-auto-reconnect="true"
                             onClick={handlePickCustomZip}
                             class="px-4 py-2.5 rounded-lg bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-300 border border-emerald-500/40 text-xs font-semibold transition-colors"
                           >
