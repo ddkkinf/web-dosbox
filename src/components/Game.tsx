@@ -278,10 +278,9 @@ export function Game({ game, onExit }: GameProps) {
       game.id.toLowerCase().includes("prince") ||
       game.entry.toUpperCase() === "KOEI.COM",
   );
+  const isNativeAutolock = Boolean(game.useMouse);
   const [isPointerLocked, setIsPointerLocked] = useState(false);
-  const [autoLockMouse, setAutoLockMouse] = useState<boolean>(() =>
-    Boolean(game.useMouse),
-  );
+  const [autoLockMouse, setAutoLockMouse] = useState<boolean>(isNativeAutolock);
   const [mouseSens, setMouseSens] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("web-dosbox-mouse-sens"));
@@ -302,20 +301,26 @@ export function Game({ game, onExit }: GameProps) {
 
   const dosMouseLockedRef = useRef(false);
 
-  const syncDosMouseCapture = useCallback((locked: boolean) => {
-    if (locked !== dosMouseLockedRef.current && keydownHandlers.current.length > 0) {
-      dosMouseLockedRef.current = locked;
-      // Send Ctrl+F10 to toggle DOSBox internal sdl.mouse.locked (relative vs absolute mode)
-      const ctrlDown = createKeyboardEvent("keydown", 17, 1);
-      const f10Down = createKeyboardEvent("keydown", 121, 0);
-      const f10Up = createKeyboardEvent("keyup", 121, 0);
-      const ctrlUp = createKeyboardEvent("keyup", 17, 1);
-      keydownHandlers.current.forEach((h) => h(ctrlDown));
-      keydownHandlers.current.forEach((h) => h(f10Down));
-      keyupHandlers.current.forEach((h) => h(f10Up));
-      keyupHandlers.current.forEach((h) => h(ctrlUp));
-    }
-  }, []);
+  const syncDosMouseCapture = useCallback(
+    (locked: boolean) => {
+      // When native DOSBox autolock=true is enabled, DOSBox itself syncs sdl.mouse.locked
+      // via emscripten pointerlockchange callback. Sending Ctrl+F10 would double-toggle it.
+      if (isNativeAutolock) return;
+      if (locked !== dosMouseLockedRef.current && keydownHandlers.current.length > 0) {
+        dosMouseLockedRef.current = locked;
+        // Send Ctrl+F10 to toggle DOSBox internal sdl.mouse.locked (relative vs absolute mode)
+        const ctrlDown = createKeyboardEvent("keydown", 17, 1);
+        const f10Down = createKeyboardEvent("keydown", 121, 0);
+        const f10Up = createKeyboardEvent("keyup", 121, 0);
+        const ctrlUp = createKeyboardEvent("keyup", 17, 1);
+        keydownHandlers.current.forEach((h) => h(ctrlDown));
+        keydownHandlers.current.forEach((h) => h(f10Down));
+        keyupHandlers.current.forEach((h) => h(f10Up));
+        keyupHandlers.current.forEach((h) => h(ctrlUp));
+      }
+    },
+    [isNativeAutolock],
+  );
 
   const requestCanvasPointerLock = useCallback(() => {
     const el = canvas.current;
@@ -566,6 +571,7 @@ export function Game({ game, onExit }: GameProps) {
       try {
         const { fs, main } = await createDos(canvas.current, {
           cycles: game.cycles,
+          autolock: isNativeAutolock,
         });
         if (disposed) return;
         dosFsRef.current = fs;
@@ -932,6 +938,17 @@ export function Game({ game, onExit }: GameProps) {
   }, [game.id, isBrowserDir, isLocalDir]);
 
   const togglePointerLock = useCallback(() => {
+    if (isNativeAutolock) {
+      if (document.pointerLockElement === canvas.current) {
+        document.exitPointerLock?.();
+      } else {
+        setAutoLockMouse(true);
+        requestCanvasPointerLock();
+        setToastMessage("마우스 게임 안 고정 ON (ESC로 해제)");
+      }
+      return;
+    }
+
     if (autoLockMouse) {
       setAutoLockMouse(false);
       if (document.pointerLockElement === canvas.current) {
@@ -943,7 +960,7 @@ export function Game({ game, onExit }: GameProps) {
       requestCanvasPointerLock();
       setToastMessage("마우스 게임 안 고정 ON (ESC로 해제)");
     }
-  }, [autoLockMouse, requestCanvasPointerLock]);
+  }, [autoLockMouse, isNativeAutolock, requestCanvasPointerLock]);
 
   const cycleMouseSensitivity = useCallback(() => {
     const steps = [0.5, 0.75, 1, 1.5, 2];
@@ -1019,18 +1036,22 @@ export function Game({ game, onExit }: GameProps) {
             <button
               type="button"
               class={`game__header__item px-2 text-[11px] font-mono ${
-                autoLockMouse
+                isPointerLocked
                   ? "text-emerald-300 bg-emerald-500/20"
-                  : "text-gray-400"
+                  : autoLockMouse
+                    ? "text-amber-300 bg-amber-500/15"
+                    : "text-gray-400"
               }`}
               title={
-                autoLockMouse
-                  ? "마우스 게임 안 고정 ON (화면 클릭 시 고정·ESC 해제 / 누르면 자유 커서 모드)"
-                  : "마우스 게임 안 고정 OFF (누르면 켜지고 게임 안에서만 커서 이동)"
+                isNativeAutolock
+                  ? "마우스 게임 안 고정 (게임 화면 클릭 또는 이 버튼 클릭 시 고정 · ESC로 해제)"
+                  : autoLockMouse
+                    ? "마우스 게임 안 고정 ON (화면 클릭 시 고정·ESC 해제 / 누르면 자유 커서 모드)"
+                    : "마우스 게임 안 고정 OFF (누르면 켜지고 게임 안에서만 커서 이동)"
               }
               onClick={togglePointerLock}
             >
-              {autoLockMouse ? "🔒" : "🖱️"}
+              {isPointerLocked ? "🔒" : "🖱️"}
             </button>
             <button
               type="button"

@@ -26,7 +26,7 @@ export default defineConfig({
               .replace("gamepads[i]!==undefined", "Boolean(gamepads[i])")
               .replace(
                 'if(Browser.pointerLock){if(event.type!="mousemove"&&"mozMovementX"in event){Browser.mouseMovementX=Browser.mouseMovementY=0}else{Browser.mouseMovementX=Browser.getMovementX(event);Browser.mouseMovementY=Browser.getMovementY(event)}if(typeof SDL!="undefined"){Browser.mouseX=SDL.mouseX+Browser.mouseMovementX;Browser.mouseY=SDL.mouseY+Browser.mouseMovementY}else{Browser.mouseX+=Browser.mouseMovementX;Browser.mouseY+=Browser.mouseMovementY}}',
-                'if(Browser.pointerLock){if(event.type!="mousemove"){Browser.mouseMovementX=Browser.mouseMovementY=0}else{var _s=window.__DOSBOX_MOUSE_SENS__||1;Browser._plRemX=(Browser._plRemX||0)+Browser.getMovementX(event)*_s;Browser._plRemY=(Browser._plRemY||0)+Browser.getMovementY(event)*_s;Browser.mouseMovementX=Math.trunc(Browser._plRemX);Browser.mouseMovementY=Math.trunc(Browser._plRemY);Browser._plRemX-=Browser.mouseMovementX;Browser._plRemY-=Browser.mouseMovementY}var _cw=Module["canvas"].width||640,_ch=Module["canvas"].height||400;Browser.mouseX=Math.max(0,Math.min(_cw,(isFinite(Browser.mouseX)?Browser.mouseX:_cw/2)+Browser.mouseMovementX));Browser.mouseY=Math.max(0,Math.min(_ch,(isFinite(Browser.mouseY)?Browser.mouseY:_ch/2)+Browser.mouseMovementY))}',
+                'if(Browser.pointerLock){var _cw=Module["canvas"].width||640,_ch=Module["canvas"].height||400;if(event.type!="mousemove"){Browser.mouseMovementX=Browser.mouseMovementY=0}else{var _s=window.__DOSBOX_MOUSE_SENS__||1;var _plY=_ch>=400?2:1;Browser._plRemX=(Browser._plRemX||0)+Browser.getMovementX(event)*_s;Browser._plRemY=(Browser._plRemY||0)+Browser.getMovementY(event)*_s*_plY;Browser.mouseMovementX=Math.trunc(Browser._plRemX);Browser.mouseMovementY=Math.trunc(Browser._plRemY);Browser._plRemX-=Browser.mouseMovementX;Browser._plRemY-=Browser.mouseMovementY}Browser.mouseX=Math.max(0,Math.min(_cw-1,(isFinite(Browser.mouseX)?Browser.mouseX:_cw/2)+Browser.mouseMovementX));Browser.mouseY=Math.max(0,Math.min(_ch-1,(isFinite(Browser.mouseY)?Browser.mouseY:_ch/2)+Browser.mouseMovementY))}',
               )
               .replace(
                 "var x=event.pageX-(scrollX+rect.left);var y=event.pageY-(scrollY+rect.top);x=x*(cw/rect.width);y=y*(ch/rect.height);Browser.mouseMovementX=x-Browser.mouseX;Browser.mouseMovementY=y-Browser.mouseY;Browser.mouseX=x;Browser.mouseY=y",
@@ -35,6 +35,10 @@ export default defineConfig({
               .replace(
                 'case"mouseout":for(var i=0;i<3;i++){',
                 'case"mouseout":Browser._lastRawX=Browser._lastRawY=undefined;for(var i=0;i<3;i++){',
+              )
+              .replace(
+                'case"touchstart":case"touchend":case"touchmove":{var touch=event.touch;if(!Browser.touches[touch.identifier])break;',
+                'case"touchstart":case"touchend":case"touchmove":{if(Browser.pointerLock)return false;var touch=event.touch;if(!Browser.touches[touch.identifier])return false;',
               ),
         },
         {
@@ -44,7 +48,7 @@ export default defineConfig({
             content
               .replace("pcspeaker=true", "pcspeaker=false")
               .replace("joysticktype=auto", "joysticktype=none")
-              .replace("js-dos-cache (", "js-dos-cache-v6 ("),
+              .replace("js-dos-cache (", "js-dos-cache-v8 ("),
         },
       ],
     }),
