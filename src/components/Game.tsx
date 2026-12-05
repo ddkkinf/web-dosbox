@@ -11,6 +11,10 @@ import {
 } from "../config/games";
 import { createDos } from "../dos/create-dos";
 import {
+  applyHighRewardFixes,
+  resolveHighRewardMouseYScale,
+} from "../dos/high-reward";
+import {
   EventHandler,
   blockAddEventListener,
   createKeyboardEvent,
@@ -296,13 +300,12 @@ export function Game({ game, onExit }: GameProps) {
   const dosMouseLockedRef = useRef(false);
 
   useEffect(() => {
-    const isHighReward = game.id.toLowerCase().includes("high_reward");
     (window as any).__DOSBOX_MOUSE_Y_SCALE__ =
-      game.mouseYScale ?? (isHighReward ? 480 / 440 : 1);
+      resolveHighRewardMouseYScale(game);
     return () => {
       (window as any).__DOSBOX_MOUSE_Y_SCALE__ = 1;
     };
-  }, [game.id, game.mouseYScale]);
+  }, [game]);
 
   useEffect(() => {
     const toggleDosMouseCapture = () => {
@@ -325,9 +328,15 @@ export function Game({ game, onExit }: GameProps) {
         toggleDosMouseCapture();
       }
     };
+    const onWindowBlur = () => {
+      // DOSBox automatically unlocks sdl.mouse.locked on window blur
+      dosMouseLockedRef.current = false;
+    };
     document.addEventListener("pointerlockchange", onPointerLockChange);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       document.removeEventListener("pointerlockchange", onPointerLockChange);
+      window.removeEventListener("blur", onWindowBlur);
     };
   }, []);
 
@@ -545,6 +554,7 @@ export function Game({ game, onExit }: GameProps) {
         if (isLocalDir) {
           await extractLocalBundleToDosFs(fs, game.gameFile);
           if (disposed) return;
+          applyHighRewardFixes(fs, game);
 
           stopWatcher = watchDosFsDirectoryChanges(fs, async (changedFiles) => {
             try {
@@ -572,6 +582,7 @@ export function Game({ game, onExit }: GameProps) {
         } else if (isBrowserDir) {
           await extractBrowserDirToDosFs(fs, game.id);
           if (disposed) return;
+          applyHighRewardFixes(fs, game);
 
           const hasWritableHandle = !!getBrowserGameDirHandle(game.id);
           const db = !hasWritableHandle
@@ -627,6 +638,7 @@ export function Game({ game, onExit }: GameProps) {
               : `/static/game/${game.gameFile}`;
           await fs.extract(extractUrl);
           if (disposed) return;
+          applyHighRewardFixes(fs, game);
 
           const savedEntries = await db.loadAll();
           if (savedEntries.length > 0) {
