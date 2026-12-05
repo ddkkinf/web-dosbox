@@ -676,12 +676,17 @@ export function Game({ game, onExit }: GameProps) {
         const entryCmd = dosEntry.toUpperCase().endsWith(".BAT")
           ? `CALL ${dosEntry}`
           : dosEntry;
-        const ci = await main([
-          "-c",
-          entryCmd,
-          "-c",
-          "@ECHO __WEB_DOSBOX_EXIT__",
-        ]);
+        const isLogh4 =
+          game.id.toLowerCase().includes("logh4") ||
+          game.title.includes("은하영웅전설") ||
+          /^(EUN(4|388|210)\.BAT|G4X\.EXE)$/i.test(game.entry);
+        const launchArgs: string[] = [];
+        if (isLogh4) {
+          // Reserve low 64KB conventional memory so SYN388/SYNPLAY/G4X don't corrupt DOS MCB chain when FM sound is enabled
+          launchArgs.push("-c", "loadfix -64");
+        }
+        launchArgs.push("-c", entryCmd, "-c", "@ECHO __WEB_DOSBOX_EXIT__");
+        const ci = await main(launchArgs);
         ciRef.current = ci;
         if (disposed) {
           ci?.exit?.();
