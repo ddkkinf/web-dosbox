@@ -328,7 +328,13 @@ export function Launcher({ onSelectGame }: LauncherProps) {
         }
         if (getGoogleAuthSession()) {
           setPendingDriveReconnect(false);
-          await loadGoogleDriveGames();
+          const catalogFresh =
+            Boolean(persistedCatalog?.games.length) &&
+            Boolean(persistedCatalog?.scannedAt) &&
+            Date.now() - (persistedCatalog?.scannedAt ?? 0) < 10 * 60_000;
+          if (!catalogFresh) {
+            await loadGoogleDriveGames();
+          }
           return;
         }
         if (getLastSignedInGoogleUser()) {
@@ -513,9 +519,11 @@ export function Launcher({ onSelectGame }: LauncherProps) {
         if (mounted) setIsStaticHost(Boolean(probe.isStaticHost));
 
         const cachedMem = getCachedGoogleDriveSession();
-        if (!cachedMem) {
+        let activeCatalog = cachedMem;
+        if (!activeCatalog) {
           const persistedCatalog = await loadPersistedGoogleDriveCatalog();
           if (persistedCatalog && mounted) {
+            activeCatalog = persistedCatalog;
             setGames(persistedCatalog.games);
             setDisplayDir(persistedCatalog.displayDir);
             setGoogleUser(persistedCatalog.user ?? getGoogleUserProfile());
@@ -525,7 +533,11 @@ export function Launcher({ onSelectGame }: LauncherProps) {
 
         if (getGoogleAuthSession()) {
           if (mounted) setPendingDriveReconnect(false);
-          if (!cachedMem) {
+          const catalogFresh =
+            Boolean(activeCatalog?.games.length) &&
+            Boolean(activeCatalog?.scannedAt) &&
+            Date.now() - (activeCatalog?.scannedAt ?? 0) < 10 * 60_000;
+          if (!catalogFresh) {
             await loadGoogleDriveGames();
           }
         } else if (getLastSignedInGoogleUser()) {

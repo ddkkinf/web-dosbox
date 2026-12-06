@@ -54,6 +54,41 @@ async function parseErrorMessage(res: Response, fallback: string): Promise<strin
   return `${fallback} (HTTP ${res.status})`;
 }
 
+export async function listAllAccessibleDriveFiles(): Promise<DriveFileMeta[]> {
+  const files: DriveFileMeta[] = [];
+  let pageToken: string | undefined;
+
+  do {
+    const params = new URLSearchParams({
+      q: "trashed = false",
+      pageSize: "1000",
+      fields:
+        "nextPageToken,files(id,name,mimeType,size,md5Checksum,modifiedTime,parents)",
+    });
+    if (pageToken) {
+      params.set("pageToken", pageToken);
+    }
+
+    const res = await driveFetch(`${DRIVE_API_BASE}/files?${params.toString()}`);
+    if (!res.ok) {
+      throw new Error(
+        await parseErrorMessage(res, "Google Drive 파일 목록 조회 실패"),
+      );
+    }
+
+    const data = (await res.json()) as {
+      files?: DriveFileMeta[];
+      nextPageToken?: string;
+    };
+    if (data.files) {
+      files.push(...data.files);
+    }
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+
+  return files;
+}
+
 export async function listDriveChildren(
   folderId: string,
 ): Promise<DriveFileMeta[]> {
@@ -187,18 +222,29 @@ export async function listDriveFolderTreeRecursive(
   const prefix = options?.prefix ?? "";
   const children = await listDriveChildren(folderId);
   const results: DriveTreeEntry[] = [];
+  const subFolders: Array<{ id: string; relPath: string }> = [];
 
   for (const child of children) {
     if (!includeHidden && child.name.startsWith(".")) continue;
     const relPath = prefix ? `${prefix}/${child.name}` : child.name;
     if (child.mimeType === DRIVE_FOLDER_MIME) {
-      const nested = await listDriveFolderTreeRecursive(child.id, {
-        includeHidden,
-        prefix: relPath,
-      });
-      results.push(...nested);
+      subFolders.push({ id: child.id, relPath });
     } else {
       results.push({ relPath, file: child });
+    }
+  }
+
+  if (subFolders.length > 0) {
+    const nestedLists = await Promise.all(
+      subFolders.map((sub) =>
+        listDriveFolderTreeRecursive(sub.id, {
+          includeHidden,
+          prefix: sub.relPath,
+        }),
+      ),
+    );
+    for (const nested of nestedLists) {
+      results.push(...nested);
     }
   }
 

@@ -14,10 +14,12 @@ import {
   DriveFileMeta,
   DriveTreeEntry,
   copyDriveFile,
+  createDriveFolder,
   downloadDriveFileBytes,
   ensureDriveFolderPath,
   findDriveFolderByName,
   findOrCreateDriveFolder,
+  listAllAccessibleDriveFiles,
   listDriveChildren,
   listDriveFolderTreeRecursive,
   updateDriveFileBytes,
@@ -55,6 +57,7 @@ export interface CachedGoogleDriveSession {
   displayDir: string;
   user: GoogleUserProfile | null;
   games: GameConfig[];
+  scannedAt?: number;
 }
 
 export interface DriveUploadProgress {
@@ -74,6 +77,7 @@ interface PersistedDriveCatalog {
   rootFolderName: string;
   displayDir: string;
   userEmail?: string;
+  scannedAt?: number;
   games: Array<Omit<GameConfig, "coverImage">>;
 }
 
@@ -89,6 +93,7 @@ function persistDriveCatalog(session: CachedGoogleDriveSession | null): void {
       rootFolderName: session.rootFolderName,
       displayDir: session.displayDir,
       userEmail: session.user?.email,
+      scannedAt: session.scannedAt ?? Date.now(),
       games: session.games.map(({ coverImage: _cover, ...rest }) => rest),
     };
     window.localStorage.setItem(
@@ -140,13 +145,16 @@ export async function loadPersistedGoogleDriveCatalog(): Promise<CachedGoogleDri
       hydratedGames.push({ ...item, coverImage });
     }
 
-    return {
+    const session: CachedGoogleDriveSession = {
       rootFolderId: parsed.rootFolderId,
       rootFolderName: parsed.rootFolderName,
       displayDir: parsed.displayDir,
       user: currentUser,
       games: hydratedGames,
+      scannedAt: parsed.scannedAt,
     };
+    cachedDriveSession = session;
+    return session;
   } catch {
     return null;
   }
@@ -241,14 +249,35 @@ async function driveFolderHasDirectGameFiles(
   });
 }
 
-async function buildGameConfigFromDriveFolder(
+function collectTreeFromIndex(
+  folderId: string,
+  childrenByParentId: Map<string, DriveFileMeta[]>,
+  prefix = "",
+): DriveTreeEntry[] {
+  const children = childrenByParentId.get(folderId) || [];
+  const results: DriveTreeEntry[] = [];
+  for (const child of children) {
+    if (child.name.startsWith(".")) continue;
+    const relPath = prefix ? `${prefix}/${child.name}` : child.name;
+    if (child.mimeType === DRIVE_FOLDER_MIME) {
+      results.push(
+        ...collectTreeFromIndex(child.id, childrenByParentId, relPath),
+      );
+    } else {
+      results.push({ relPath, file: child });
+    }
+  }
+  return results;
+}
+
+async function buildGameConfigFromDriveEntries(
   id: string,
   folder: DriveFileMeta,
+  allEntries: DriveTreeEntry[],
   parentPath: string,
   folderGroup?: string,
   leafFolderName?: string,
 ): Promise<OrderedGameConfig | null> {
-  const allEntries = await listDriveFolderTreeRecursive(folder.id);
   if (allEntries.length === 0) return null;
 
   let customMeta: Record<string, any> = {};
@@ -331,60 +360,102 @@ export async function disconnectGoogleDriveAccount(): Promise<void> {
 }
 
 export async function scanGoogleDriveGames(): Promise<CachedGoogleDriveSession> {
-  const rootFolder = await findOrCreateDriveFolder(
-    GOOGLE_DRIVE_ROOT_FOLDER_NAME,
-    "root",
-  );
+  // Fetch all app-accessible files in 1~2 bulk requests instead of dozens of per-folder calls
+  const allFiles = await listAllAccessibleDriveFiles();
+
+  let rootFolder =
+    allFiles.find(
+      (f) =>
+        f.mimeType === DRIVE_FOLDER_MIME &&
+        f.name === GOOGLE_DRIVE_ROOT_FOLDER_NAME,
+    ) ?? null;
+
+  if (!rootFolder) {
+    rootFolder = await createDriveFolder(GOOGLE_DRIVE_ROOT_FOLDER_NAME, "root");
+  }
+
+  const childrenByParentId = new Map<string, DriveFileMeta[]>();
+  for (const file of allFiles) {
+    for (const parentId of file.parents || []) {
+      let list = childrenByParentId.get(parentId);
+      if (!list) {
+        list = [];
+        childrenByParentId.set(parentId, list);
+      }
+      list.push(file);
+    }
+  }
+
   gameFolderIdMap.clear();
 
-  const topChildren = await listDriveChildren(rootFolder.id);
+  const topChildren = childrenByParentId.get(rootFolder.id) || [];
   const topFolders = topChildren.filter(
     (c) => c.mimeType === DRIVE_FOLDER_MIME && !c.name.startsWith("."),
   );
 
-  const games: OrderedGameConfig[] = [];
+  interface ScanTask {
+    id: string;
+    folder: DriveFileMeta;
+    entries: DriveTreeEntry[];
+    parentPath: string;
+    folderGroup?: string;
+    leafFolderName: string;
+  }
+
+  const scanTasks: ScanTask[] = [];
 
   for (const folder of topFolders) {
-    const children = await listDriveChildren(folder.id);
+    const children = childrenByParentId.get(folder.id) || [];
     if (await driveFolderHasDirectGameFiles(children)) {
-      const config = await buildGameConfigFromDriveFolder(
-        `gdrive:${folder.name}`,
+      scanTasks.push({
+        id: `gdrive:${folder.name}`,
         folder,
-        GOOGLE_DRIVE_ROOT_FOLDER_NAME,
-        undefined,
-        folder.name,
-      );
-      if (config) games.push(config);
+        entries: collectTreeFromIndex(folder.id, childrenByParentId),
+        parentPath: GOOGLE_DRIVE_ROOT_FOLDER_NAME,
+        leafFolderName: folder.name,
+      });
     } else {
       const subFolders = children.filter(
         (c) => c.mimeType === DRIVE_FOLDER_MIME && !c.name.startsWith("."),
       );
-      const groupItems: OrderedGameConfig[] = [];
-      for (const sub of subFolders) {
-        const subConfig = await buildGameConfigFromDriveFolder(
-          `gdrive:${folder.name}/${sub.name}`,
-          sub,
-          `${GOOGLE_DRIVE_ROOT_FOLDER_NAME}/${folder.name}`,
-          folder.name,
-          sub.name,
-        );
-        if (subConfig) groupItems.push(subConfig);
-      }
-
-      if (groupItems.length > 0) {
-        games.push(...groupItems);
+      if (subFolders.length > 0) {
+        for (const sub of subFolders) {
+          scanTasks.push({
+            id: `gdrive:${folder.name}/${sub.name}`,
+            folder: sub,
+            entries: collectTreeFromIndex(sub.id, childrenByParentId),
+            parentPath: `${GOOGLE_DRIVE_ROOT_FOLDER_NAME}/${folder.name}`,
+            folderGroup: folder.name,
+            leafFolderName: sub.name,
+          });
+        }
       } else {
-        const fallback = await buildGameConfigFromDriveFolder(
-          `gdrive:${folder.name}`,
+        scanTasks.push({
+          id: `gdrive:${folder.name}`,
           folder,
-          GOOGLE_DRIVE_ROOT_FOLDER_NAME,
-          undefined,
-          folder.name,
-        );
-        if (fallback) games.push(fallback);
+          entries: collectTreeFromIndex(folder.id, childrenByParentId),
+          parentPath: GOOGLE_DRIVE_ROOT_FOLDER_NAME,
+          leafFolderName: folder.name,
+        });
       }
     }
   }
+
+  // Hydrate game.json & cover.* in parallel (mostly IndexedDB cache hits)
+  const games: OrderedGameConfig[] = [];
+  await runWithConcurrency(scanTasks, 6, async (task) => {
+    const config = await buildGameConfigFromDriveEntries(
+      task.id,
+      task.folder,
+      task.entries,
+      task.parentPath,
+      task.folderGroup,
+      task.leafFolderName,
+    );
+    if (config) {
+      games.push(config);
+    }
+  });
 
   const cleanGames = sortAndCleanOrderedGames(games);
   const session: CachedGoogleDriveSession = {
@@ -393,6 +464,7 @@ export async function scanGoogleDriveGames(): Promise<CachedGoogleDriveSession> 
     displayDir: `Google Drive/${rootFolder.name}`,
     user: getGoogleUserProfile(),
     games: cleanGames,
+    scannedAt: Date.now(),
   };
   cachedDriveSession = session;
   persistDriveCatalog(session);
