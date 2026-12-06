@@ -1,5 +1,4 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { debounce } from "../utils/timing";
 
 interface BundleFileEntry {
   path: string;
@@ -162,14 +161,21 @@ function listEmscriptenGameFiles(emFs: any): string[] {
   return found;
 }
 
+export interface DosFsWatcher {
+  stop: () => void;
+  flushNow: () => void;
+}
+
 /**
  * Watches all files in DOSBox's virtual C:\ drive ("/") and reports newly created or modified files.
+ * Only resets the debounce timer when new file changes are observed (preventing timer starvation
+ * when debounceMs > pollIntervalMs, such as for cloud sources like Google Drive).
  */
 export function watchDosFsDirectoryChanges(
   dosFs: any,
   onChangedFiles: (changed: DosFsFileEntry[]) => void,
   options?: WatchDosFsOptions,
-): () => void {
+): DosFsWatcher {
   const emFs = dosFs.fs;
   const snapshots = new Map<string, FileSnapshot>();
   const debounceMs = options?.debounceMs ?? 450;
@@ -191,13 +197,45 @@ export function watchDosFsDirectoryChanges(
     }
   }
 
-  const pendingPaths = new Set<string>();
+  // Tracks dirty files with their most recently observed (mtimeMs, size) so repeated polls
+  // for the same unmodified dirty file do NOT reset the debounce timer.
+  const pendingStats = new Map<string, { mtimeMs: number; size: number }>();
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const flushChanges = debounce(() => {
-    if (pendingPaths.size === 0) return;
+  const scanForChanges = (): boolean => {
+    let foundNewChange = false;
+    const currentFiles = listEmscriptenGameFiles(emFs);
+    for (const relPath of currentFiles) {
+      try {
+        const fullPath = "/" + relPath;
+        const stat = emFs.stat(fullPath);
+        const mtimeMs = stat.mtime.getTime();
+        const size = stat.size;
+        const prev = snapshots.get(relPath);
+
+        if (!prev || prev.mtimeMs !== mtimeMs || prev.size !== size) {
+          const pending = pendingStats.get(relPath);
+          if (!pending || pending.mtimeMs !== mtimeMs || pending.size !== size) {
+            pendingStats.set(relPath, { mtimeMs, size });
+            foundNewChange = true;
+          }
+        }
+      } catch {
+        // Ignore transient stat error
+      }
+    }
+    return foundNewChange;
+  };
+
+  const doFlush = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (pendingStats.size === 0) return;
+
     const toSync: DosFsFileEntry[] = [];
-
-    for (const relPath of pendingPaths) {
+    for (const relPath of pendingStats.keys()) {
       try {
         const fullPath = "/" + relPath;
         const stat = emFs.stat(fullPath);
@@ -222,36 +260,37 @@ export function watchDosFsDirectoryChanges(
       }
     }
 
-    pendingPaths.clear();
+    pendingStats.clear();
     if (toSync.length > 0) {
       onChangedFiles(toSync);
     }
-  }, debounceMs);
+  };
+
+  const scheduleFlush = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+    }
+    flushTimer = setTimeout(doFlush, debounceMs);
+  };
 
   const intervalId = window.setInterval(() => {
-    const currentFiles = listEmscriptenGameFiles(emFs);
-    for (const relPath of currentFiles) {
-      try {
-        const fullPath = "/" + relPath;
-        const stat = emFs.stat(fullPath);
-        const mtimeMs = stat.mtime.getTime();
-        const prev = snapshots.get(relPath);
-
-        if (!prev || prev.mtimeMs !== mtimeMs || prev.size !== stat.size) {
-          pendingPaths.add(relPath);
-        }
-      } catch {
-        // Ignore transient stat error
-      }
-    }
-
-    if (pendingPaths.size > 0) {
-      flushChanges();
+    if (scanForChanges()) {
+      scheduleFlush();
     }
   }, pollIntervalMs);
 
-  return () => {
-    window.clearInterval(intervalId);
+  return {
+    flushNow() {
+      scanForChanges();
+      doFlush();
+    },
+    stop() {
+      window.clearInterval(intervalId);
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+    },
   };
 }
 

@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 
 import { createDos } from "../dos/create-dos";
 import {
+  DosFsWatcher,
   readDosFsFileCaseInsensitive,
   watchDosFsDirectoryChanges,
   writeDosFsFileCaseInsensitive,
@@ -364,7 +365,9 @@ export function Game({ game, source, onExit }: GameProps) {
 
   const dosFsRef = useRef<any>(null);
   const ciRef = useRef<any>(null);
+  const watcherRef = useRef<DosFsWatcher | null>(null);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingSavesCountRef = useRef<number>(0);
 
   const saveFile = game.saveFile || "SAVE.DAT";
   const [mountProgress, setMountProgress] = useState<MountProgress | null>(
@@ -543,7 +546,7 @@ export function Game({ game, source, onExit }: GameProps) {
     window.addEventListener("beforeunload", handleBeforeUnload);
 
     let disposed = false;
-    let stopWatcher: (() => void) | undefined;
+    let watcher: DosFsWatcher | undefined;
     let joystick: ReturnType<typeof nipple.create> | undefined;
 
     const boot = async () => {
@@ -572,38 +575,45 @@ export function Game({ game, source, onExit }: GameProps) {
         setMountProgress(null);
         applyHighRewardFixes(fs, game);
 
-        stopWatcher = watchDosFsDirectoryChanges(
+        watcher = watchDosFsDirectoryChanges(
           fs,
           (changedFiles) => {
-            saveQueueRef.current = saveQueueRef.current.then(async () => {
-              if (disposed) return;
-              try {
-                const savedNames: string[] = [];
-                for (const item of changedFiles) {
-                  const res = await source.saveFile(item.relPath, item.bytes);
-                  savedNames.push(res.relPath);
-                }
-                if (!disposed && savedNames.length > 0) {
-                  setToastMessage(
-                    `${source.storageLabel}에 저장됨: ${savedNames.join(", ")}`,
+            pendingSavesCountRef.current += 1;
+            saveQueueRef.current = saveQueueRef.current
+              .then(async () => {
+                try {
+                  const savedNames: string[] = [];
+                  for (const item of changedFiles) {
+                    const res = await source.saveFile(item.relPath, item.bytes);
+                    savedNames.push(res.relPath);
+                  }
+                  if (!disposed && savedNames.length > 0) {
+                    setToastMessage(
+                      `${source.storageLabel}에 저장됨: ${savedNames.join(", ")}`,
+                    );
+                    isClearExit.current = true;
+                    setTimeout(() => {
+                      isClearExit.current = false;
+                    }, 5000);
+                  }
+                } catch (err) {
+                  console.error("Save sync error:", err);
+                  if (!disposed) {
+                    setToastMessage(
+                      `${source.storageLabel} 세이브 동기화 중 오류가 발생했습니다.`,
+                    );
+                  }
+                } finally {
+                  pendingSavesCountRef.current = Math.max(
+                    0,
+                    pendingSavesCountRef.current - 1,
                   );
-                  isClearExit.current = true;
-                  setTimeout(() => {
-                    isClearExit.current = false;
-                  }, 5000);
                 }
-              } catch (err) {
-                console.error("Save sync error:", err);
-                if (!disposed) {
-                  setToastMessage(
-                    `${source.storageLabel} 세이브 동기화 중 오류가 발생했습니다.`,
-                  );
-                }
-              }
-            });
+              });
           },
           { debounceMs: source.syncDebounceMs },
         );
+        watcherRef.current = watcher;
 
         const dosEntry = game.entry.replace(/\//g, "\\");
         const entryCmd = dosEntry.toUpperCase().endsWith(".BAT")
@@ -627,11 +637,27 @@ export function Game({ game, source, onExit }: GameProps) {
         }
 
         let stdoutBuf = "";
+        let exitingFromDos = false;
         ci?.listenStdout?.((text: string) => {
           stdoutBuf = (stdoutBuf + text).slice(-512);
-          if (stdoutBuf.includes("__WEB_DOSBOX_EXIT__") && !disposed) {
-            isClearExit.current = true;
-            onExit();
+          if (
+            stdoutBuf.includes("__WEB_DOSBOX_EXIT__") &&
+            !disposed &&
+            !exitingFromDos
+          ) {
+            exitingFromDos = true;
+            watcherRef.current?.flushNow();
+            if (pendingSavesCountRef.current > 0) {
+              setToastMessage(
+                `${source.storageLabel}에 세이브 동기화를 마무리하는 중...`,
+              );
+            }
+            saveQueueRef.current.finally(() => {
+              if (!disposed) {
+                isClearExit.current = true;
+                onExit();
+              }
+            });
           }
         });
 
@@ -678,8 +704,10 @@ export function Game({ game, source, onExit }: GameProps) {
     boot();
 
     return () => {
+      watcher?.flushNow();
+      watcher?.stop();
+      watcherRef.current = null;
       disposed = true;
-      stopWatcher?.();
       joystick?.destroy();
       try {
         ciRef.current?.exit?.();
@@ -721,12 +749,19 @@ export function Game({ game, source, onExit }: GameProps) {
     }
   }, []);
 
-  const handleExitGame = useCallback(() => {
+  const handleExitGame = useCallback(async () => {
     if (confirm("게임을 종료하고 런처 화면으로 돌아가시겠습니까?")) {
+      watcherRef.current?.flushNow();
+      if (pendingSavesCountRef.current > 0) {
+        setToastMessage(
+          `${source.storageLabel}에 세이브 동기화를 마무리하는 중...`,
+        );
+        await saveQueueRef.current;
+      }
       isClearExit.current = true;
       onExit();
     }
-  }, [onExit]);
+  }, [onExit, source.storageLabel]);
 
   const resetGame = useCallback(async () => {
     if (

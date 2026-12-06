@@ -666,7 +666,7 @@ export function createGoogleDriveRuntimeSource(
 
   return {
     storageLabel: "Google Drive",
-    syncDebounceMs: 1500,
+    syncDebounceMs: 1000,
     canSaveCoverDirectly: true,
 
     async mountToDosFs(
