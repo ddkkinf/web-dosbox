@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { writeFileToDosFs } from "../dos/dos-fs";
+import { md5Hex } from "../utils/md5";
 import {
   COVER_CANDIDATES,
   OrderedGameConfig,
@@ -495,9 +496,33 @@ async function uploadEntriesToGoogleDrive(
     return lower === "game.json" || isExecutable(entry.relPath);
   });
 
-  const targetFolder = isSingleGameFolder
-    ? await findOrCreateDriveFolder(pickedFolderName, rootFolder.id)
-    : rootFolder;
+  let targetFolder: DriveFileMeta;
+  if (isSingleGameFolder) {
+    const direct = await findDriveFolderByName(pickedFolderName, rootFolder.id);
+    if (direct) {
+      targetFolder = direct;
+    } else {
+      // Also check 1 level deeper (e.g. Web-DOSBox/대항해시대2/water2) so uploading
+      // a single variant folder updates it in place instead of creating a duplicate
+      let groupedMatch: DriveFileMeta | null = null;
+      const topChildren = await listDriveChildren(rootFolder.id);
+      for (const child of topChildren) {
+        if (child.mimeType !== DRIVE_FOLDER_MIME || child.name.startsWith(".")) {
+          continue;
+        }
+        const nested = await findDriveFolderByName(pickedFolderName, child.id);
+        if (nested) {
+          groupedMatch = nested;
+          break;
+        }
+      }
+      targetFolder =
+        groupedMatch ??
+        (await findOrCreateDriveFolder(pickedFolderName, rootFolder.id));
+    }
+  } else {
+    targetFolder = rootFolder;
+  }
 
   // Check existing files in the destination folder to allow fast resume / avoid duplicates
   const existingTree = await listDriveFolderTreeRecursive(targetFolder.id);
@@ -533,18 +558,26 @@ async function uploadEntriesToGoogleDrive(
 
   await runWithConcurrency(entries, 4, async (entry) => {
     const existing = existingByUpperPath.get(entry.relPath.toUpperCase());
-    if (existing && Number(existing.file.size) === entry.size) {
+    const bytes = await entry.readBytes();
+
+    // Compare MD5 checksum (not just file size) so fixed-size DOS save files
+    // like KOUKAI2.DAT or GAMEFILE.000 are always uploaded when modified.
+    if (
+      existing &&
+      Number(existing.file.size) === bytes.byteLength &&
+      existing.file.md5Checksum &&
+      md5Hex(bytes) === existing.file.md5Checksum.toLowerCase()
+    ) {
       skipped += 1;
       onProgress?.({
         uploaded,
         skipped,
         total,
-        currentFile: `${entry.relPath} (이미 있음)`,
+        currentFile: `${entry.relPath} (변경 없음)`,
       });
       return;
     }
 
-    const bytes = await entry.readBytes();
     const mime = guessMimeType(entry.relPath);
 
     if (existing) {
@@ -564,7 +597,7 @@ async function uploadEntriesToGoogleDrive(
       uploaded,
       skipped,
       total,
-      currentFile: entry.relPath,
+      currentFile: existing ? `${entry.relPath} (갱신됨)` : entry.relPath,
     });
   });
 
