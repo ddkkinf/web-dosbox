@@ -45,7 +45,36 @@ import {
 type StorageMode = "local" | "google-drive";
 
 const STORAGE_MODE_KEY = "web-dosbox-storage-mode";
+const SELECTED_VARIANTS_KEY = "web-dosbox-selected-variants";
+const ENTRY_OVERRIDES_KEY = "web-dosbox-entry-overrides";
 let lastActiveStorageMode: StorageMode | null = null;
+
+function normalizeGameSelectionId(id: string): string {
+  return id.replace(/^gdrive:/, "");
+}
+
+function loadJsonRecord(key: string): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object"
+      ? (parsed as Record<string, string>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveJsonRecord(key: string, record: Record<string, string>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(record));
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function resolveInitialStorageMode(): StorageMode {
   if (lastActiveStorageMode) return lastActiveStorageMode;
@@ -103,8 +132,12 @@ export function Launcher({ onSelectGame }: LauncherProps) {
   );
   const [loadError, setLoadError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [entryOverrides, setEntryOverrides] = useState<Record<string, string>>({});
-  const [selectedVariantIds, setSelectedVariantIds] = useState<Record<string, string>>({});
+  const [entryOverrides, setEntryOverrides] = useState<Record<string, string>>(
+    () => loadJsonRecord(ENTRY_OVERRIDES_KEY),
+  );
+  const [selectedVariantIds, setSelectedVariantIds] = useState<
+    Record<string, string>
+  >(() => loadJsonRecord(SELECTED_VARIANTS_KEY));
   const [groupVariants, setGroupVariants] = useState<boolean>(true);
 
   const [searchQuery, setSearchQuery] = useState("");
@@ -964,8 +997,35 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     return groups;
   }, [filteredGames, groupVariants]);
 
+  const handleSelectVariant = useCallback(
+    (groupKey: string, variantId: string) => {
+      setSelectedVariantIds((prev) => {
+        const next = {
+          ...prev,
+          [groupKey]: normalizeGameSelectionId(variantId),
+        };
+        saveJsonRecord(SELECTED_VARIANTS_KEY, next);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleSelectEntry = useCallback((gameId: string, entry: string) => {
+    setEntryOverrides((prev) => {
+      const next = {
+        ...prev,
+        [normalizeGameSelectionId(gameId)]: entry,
+      };
+      saveJsonRecord(ENTRY_OVERRIDES_KEY, next);
+      return next;
+    });
+  }, []);
+
   const handleLaunchGame = (game: GameConfig) => {
-    const chosenEntry = entryOverrides[game.id] || game.entry;
+    const normalizedId = normalizeGameSelectionId(game.id);
+    const chosenEntry =
+      entryOverrides[normalizedId] || entryOverrides[game.id] || game.entry;
     const resolvedGame: GameConfig = {
       ...game,
       entry: chosenEntry,
@@ -1517,10 +1577,24 @@ export function Launcher({ onSelectGame }: LauncherProps) {
             <div class="game-grid">
               {displayGroups.map(({ groupKey, variants }) => {
                 const selectedVariantId = selectedVariantIds[groupKey];
+                const normalizedSelectedVariantId = selectedVariantId
+                  ? normalizeGameSelectionId(selectedVariantId)
+                  : undefined;
                 const game =
-                  variants.find((v) => v.id === selectedVariantId) || variants[0];
+                  (normalizedSelectedVariantId &&
+                    variants.find(
+                      (v) =>
+                        v.id === selectedVariantId ||
+                        normalizeGameSelectionId(v.id) ===
+                          normalizedSelectedVariantId,
+                    )) ||
+                  variants[0];
                 const isGrouped = variants.length > 1;
-                const activeEntry = entryOverrides[game.id] || game.entry;
+                const normalizedGameId = normalizeGameSelectionId(game.id);
+                const activeEntry =
+                  entryOverrides[normalizedGameId] ||
+                  entryOverrides[game.id] ||
+                  game.entry;
                 const execList = game.executables && game.executables.length > 0
                   ? game.executables
                   : [game.entry];
@@ -1611,10 +1685,10 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                           <select
                             value={game.id}
                             onChange={(e) =>
-                              setSelectedVariantIds((prev) => ({
-                                ...prev,
-                                [groupKey]: (e.target as HTMLSelectElement).value,
-                              }))
+                              handleSelectVariant(
+                                groupKey,
+                                (e.target as HTMLSelectElement).value,
+                              )
                             }
                             class="w-full px-2.5 py-1.5 rounded bg-gray-900 hover:bg-gray-800 text-xs text-amber-200 font-medium border border-gray-700 cursor-pointer focus:outline-none focus:border-amber-400"
                           >
@@ -1643,10 +1717,10 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                           <select
                             value={activeEntry}
                             onChange={(e) =>
-                              setEntryOverrides((prev) => ({
-                                ...prev,
-                                [game.id]: (e.target as HTMLSelectElement).value,
-                              }))
+                              handleSelectEntry(
+                                game.id,
+                                (e.target as HTMLSelectElement).value,
+                              )
                             }
                             title="실행할 DOS 프로그램(.COM/.EXE/.BAT) 선택"
                             class="game-tag bg-gray-800 hover:bg-gray-700 text-gray-200 font-mono border border-gray-700 cursor-pointer focus:outline-none focus:border-amber-400"
