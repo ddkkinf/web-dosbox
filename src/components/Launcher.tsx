@@ -9,11 +9,13 @@ import {
   clearAllDriveCache,
   clearCachedBrowserSession,
   clearCachedGoogleDriveSession,
+  clearPersistedDriveMirrorHandle,
   clearPersistedRootDirHandle,
   connectGoogleDriveAccount,
   createCustomZipLaunchSession,
   disconnectGoogleDriveAccount,
   fetchLocalServerGames,
+  getActiveDriveMirrorHandle,
   getBuiltInGoogleClientId,
   getCachedBrowserSession,
   getCachedGoogleDriveSession,
@@ -25,12 +27,15 @@ import {
   hasCustomGoogleClientId,
   hasFileSystemAccessApi,
   loadGoogleIdentityServices,
+  loadPersistedDriveMirrorHandle,
   loadPersistedGoogleDriveCatalog,
   loadPersistedRootDirHandle,
   resolveRuntimeSource,
+  savePersistedDriveMirrorHandle,
   scanDirectoryHandleForGames,
   scanFileListForGames,
   scanGoogleDriveGames,
+  setActiveDriveMirrorHandle,
   setCustomGoogleClientId,
   trySilentGoogleReconnect,
   uploadDirectoryHandleToGoogleDrive,
@@ -139,6 +144,9 @@ export function Launcher({ onSelectGame }: LauncherProps) {
   );
   const [pendingDriveReconnect, setPendingDriveReconnect] = useState<boolean>(
     () => Boolean(!getGoogleAuthSession() && getLastSignedInGoogleUser()),
+  );
+  const [driveMirrorHandle, setDriveMirrorHandle] = useState<any | null>(() =>
+    getActiveDriveMirrorHandle(),
   );
   const [driveUploadProgress, setDriveUploadProgress] =
     useState<DriveUploadProgress | null>(null);
@@ -491,6 +499,46 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     [loadGoogleDriveGames],
   );
 
+  const handlePickDriveMirrorFolder = useCallback(async () => {
+    setLoadError(null);
+    setStatusMessage(null);
+    if (!hasFileSystemAccessApi()) {
+      setLoadError(
+        "현재 브라우저는 로컬 폴더 직접 캐시(File System Access API)를 지원하지 않습니다. Chrome 또는 Edge를 이용해 주세요.",
+      );
+      return;
+    }
+    try {
+      const handle = await (window as any).showDirectoryPicker({
+        id: "dosbox-drive-mirror",
+        mode: "readwrite",
+      });
+      await savePersistedDriveMirrorHandle(handle);
+      if (!mountedRef.current) return;
+      setDriveMirrorHandle(handle);
+      setStatusMessage(
+        `Google Drive 로컬 캐시 폴더로 '${handle.name}'을(를) 지정했습니다. 이제 실행 시 이 폴더와 양방향 비교·동기화되고, 세이브도 로컬 폴더와 Google Drive 양쪽에 함께 저장됩니다.`,
+      );
+    } catch (err: any) {
+      if (err?.name !== "AbortError" && mountedRef.current) {
+        setLoadError(
+          err instanceof Error
+            ? err.message
+            : "로컬 캐시 폴더를 지정하는 중 오류가 발생했습니다.",
+        );
+      }
+    }
+  }, []);
+
+  const handleClearDriveMirrorFolder = useCallback(async () => {
+    await clearPersistedDriveMirrorHandle();
+    if (!mountedRef.current) return;
+    setDriveMirrorHandle(null);
+    setStatusMessage(
+      "로컬 캐시 폴더 연결을 해제했습니다. 이제 브라우저 내부 캐시(IndexedDB)를 사용합니다.",
+    );
+  }, []);
+
   const handleClearDriveCache = useCallback(async () => {
     await clearAllDriveCache();
     setStatusMessage(
@@ -512,6 +560,19 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     loadGoogleIdentityServices().catch(() => {
       // Ignore preload errors (will retry on explicit sign-in)
     });
+
+    if (hasFileSystemAccessApi() && !getActiveDriveMirrorHandle()) {
+      loadPersistedDriveMirrorHandle()
+        .then((persistedMirror) => {
+          if (persistedMirror && mounted) {
+            setActiveDriveMirrorHandle(persistedMirror);
+            setDriveMirrorHandle(persistedMirror);
+          }
+        })
+        .catch(() => {
+          // Ignore mirror handle restore errors
+        });
+    }
 
     (async () => {
       if (storageMode === "google-drive") {
@@ -1013,18 +1074,46 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                       {googleUser.email}
                     </span>
                   )}
+                  {driveMirrorHandle && (
+                    <span class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-mono rounded bg-emerald-950/60 text-emerald-300 border border-emerald-600/40">
+                      <span>📁 로컬 캐시: {driveMirrorHandle.name}</span>
+                      <button
+                        type="button"
+                        data-skip-auto-reconnect="true"
+                        onClick={handleClearDriveMirrorFolder}
+                        class="text-emerald-400 hover:text-white ml-0.5"
+                        title="로컬 캐시 폴더 연결 해제 (브라우저 내부 캐시로 전환)"
+                      >
+                        ✕
+                      </button>
+                    </span>
+                  )}
                 </>
               )}
             </div>
             <p class="text-xs text-gray-400">
               {storageMode === "google-drive" ? (
-                <>
-                  본인 Google Drive{" "}
-                  <code class="text-sky-300/90 font-mono">
-                    {GOOGLE_DRIVE_ROOT_FOLDER_NAME}
-                  </code>{" "}
-                  폴더에서 로컬 캐시로 내려받아 실행하고, 변경된 세이브를 자동 업로드합니다
-                </>
+                driveMirrorHandle ? (
+                  <>
+                    본인 Google Drive{" "}
+                    <code class="text-sky-300/90 font-mono">
+                      {GOOGLE_DRIVE_ROOT_FOLDER_NAME}
+                    </code>
+                    와 로컬{" "}
+                    <code class="text-emerald-300/90 font-mono">
+                      {driveMirrorHandle.name}
+                    </code>{" "}
+                    폴더를 양방향 캐시 동기화하며, 세이브 시 양쪽에 동시 저장합니다
+                  </>
+                ) : (
+                  <>
+                    본인 Google Drive{" "}
+                    <code class="text-sky-300/90 font-mono">
+                      {GOOGLE_DRIVE_ROOT_FOLDER_NAME}
+                    </code>{" "}
+                    폴더에서 로컬 캐시로 내려받아 실행하고, 변경된 세이브를 자동 업로드합니다
+                  </>
+                )
               ) : (
                 <>
                   로컬 <code class="text-amber-300/90 font-mono">{displayDir}</code> 폴더의 DOS 게임을 브라우저에서 바로 실행하고 세이브를 직접 동기화합니다
@@ -1086,15 +1175,36 @@ export function Launcher({ onSelectGame }: LauncherProps) {
               >
                 <span>⬆️ 드라이브에 게임 폴더 올리기</span>
               </button>
-              <button
-                type="button"
-                data-skip-auto-reconnect="true"
-                class="launcher-btn-secondary"
-                onClick={handleClearDriveCache}
-                title="브라우저에 내려받은 Google Drive 로컬 캐시 초기화"
-              >
-                <span>캐시 비우기</span>
-              </button>
+              {hasFileSystemAccessApi() && (
+                <button
+                  type="button"
+                  data-skip-auto-reconnect="true"
+                  class={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-all ${
+                    driveMirrorHandle
+                      ? "border-emerald-500/50 bg-emerald-950/50 hover:bg-emerald-900/60 text-emerald-300"
+                      : "border-gray-700 bg-gray-900/80 hover:bg-gray-800 text-gray-200"
+                  }`}
+                  onClick={handlePickDriveMirrorFolder}
+                  title="Google Drive 캐시 및 세이브 미러링에 사용할 내 컴퓨터 로컬 폴더(예: ~/games/dos-box)를 지정합니다"
+                >
+                  <span>
+                    {driveMirrorHandle
+                      ? `📁 캐시 폴더: ${driveMirrorHandle.name}`
+                      : "📁 로컬 캐시 폴더 지정"}
+                  </span>
+                </button>
+              )}
+              {!driveMirrorHandle && (
+                <button
+                  type="button"
+                  data-skip-auto-reconnect="true"
+                  class="launcher-btn-secondary"
+                  onClick={handleClearDriveCache}
+                  title="브라우저에 내려받은 Google Drive 로컬 캐시 초기화"
+                >
+                  <span>캐시 비우기</span>
+                </button>
+              )}
               <button
                 type="button"
                 data-skip-auto-reconnect="true"

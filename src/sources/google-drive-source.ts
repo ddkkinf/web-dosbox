@@ -42,6 +42,13 @@ import {
   putCachedDriveFile,
 } from "./google-drive/cache";
 import {
+  ensureMirrorHandleWritable,
+  getActiveDriveMirrorHandle,
+  getGameMirrorDirHandle,
+  readMirrorFileCaseInsensitive,
+  writeMirrorFileCaseInsensitive,
+} from "./google-drive/local-mirror";
+import {
   GameCatalogResult,
   GameConfig,
   GameRuntimeSource,
@@ -685,21 +692,32 @@ function resolveDriveFolderId(game: GameConfig): string {
   throw new Error("Google Drive 게임 폴더 ID를 찾을 수 없습니다.");
 }
 
+function resolveDriveGameRelDirParts(game: GameConfig): string[] {
+  const raw = game.id.startsWith("gdrive:")
+    ? game.id.slice("gdrive:".length)
+    : game.id;
+  return raw.split("/").filter(Boolean);
+}
+
 /**
  * Runtime source for a Google Drive game:
- * 1. Pulls only missing/changed files from the user's Google Drive into local IndexedDB cache.
- * 2. Mounts all files from the local cache into DOSBox MEMFS ("/").
- * 3. On save/file modification: writes immediately to local IndexedDB cache, then pushes
- *    the changed file back to the user's Google Drive (with automatic .initial-backup).
+ * - When a local mirror folder (e.g. ~/games/dos-box) is configured via File System Access API,
+ *   uses that real local directory as the cache/mirror (2-way MD5 diff sync on mount + writes to
+ *   BOTH local disk and Google Drive on save).
+ * - Otherwise uses browser IndexedDB as the local cache (works on mobile/Safari too).
  */
 export function createGoogleDriveRuntimeSource(
   game: GameConfig,
 ): GameRuntimeSource {
   const folderId = resolveDriveFolderId(game);
+  const gameRelDirParts = resolveDriveGameRelDirParts(game);
+  const initialMirrorRoot = getActiveDriveMirrorHandle();
+
   const remoteFilesByUpperPath = new Map<string, DriveTreeEntry>();
   const subfolderIdCache = new Map<string, string>();
   const backupFolderIdCache = new Map<string, string>();
   let backupRootFolderId: string | null = null;
+  let activeGameMirrorDir: any | null = null;
 
   async function ensureInitialBackup(
     existingEntry: DriveTreeEntry,
@@ -737,7 +755,9 @@ export function createGoogleDriveRuntimeSource(
   }
 
   return {
-    storageLabel: "Google Drive",
+    storageLabel: initialMirrorRoot
+      ? `로컬(${initialMirrorRoot.name}) + Google Drive`
+      : "Google Drive",
     syncDebounceMs: 1000,
     canSaveCoverDirectly: true,
 
@@ -753,15 +773,26 @@ export function createGoogleDriveRuntimeSource(
       // Proactively ensure at least 15 minutes remain on the access token when starting a play session
       await ensureValidAccessToken(15 * 60_000);
 
+      // Check if a local mirror folder is configured and writable
+      const mirrorRoot = getActiveDriveMirrorHandle();
+      if (mirrorRoot && (await ensureMirrorHandleWritable(mirrorRoot, true))) {
+        activeGameMirrorDir = await getGameMirrorDirHandle(
+          mirrorRoot,
+          gameRelDirParts,
+          true,
+        );
+      } else {
+        activeGameMirrorDir = null;
+      }
+
       onProgress?.({
         phase: "downloading",
-        message: "Google Drive 변경 사항을 확인하는 중...",
+        message: activeGameMirrorDir
+          ? `Google Drive ↔ 로컬 폴더(${mirrorRoot.name}) 비교 중...`
+          : "Google Drive 변경 사항을 확인하는 중...",
       });
 
-      const [remoteTree, localCache] = await Promise.all([
-        listDriveFolderTreeRecursive(folderId),
-        getCachedDriveGameFiles(game.id),
-      ]);
+      const remoteTree = await listDriveFolderTreeRecursive(folderId);
 
       remoteFilesByUpperPath.clear();
       for (const item of remoteTree) {
@@ -772,47 +803,147 @@ export function createGoogleDriveRuntimeSource(
         (e) => !isMetadataOrCoverFile(e.relPath),
       );
       const toDownload: DriveTreeEntry[] = [];
+      const toPushLocalNewer: Array<{ item: DriveTreeEntry; bytes: Uint8Array }> =
+        [];
       const readyFiles = new Map<string, Uint8Array>();
 
-      for (const item of gameEntries) {
-        const cached = localCache.get(item.relPath);
-        if (isCacheFresh(cached, item.file) && cached) {
-          readyFiles.set(item.relPath, cached.bytes);
-        } else {
-          toDownload.push(item);
+      if (activeGameMirrorDir) {
+        // Use the user's real local folder as cache/mirror (MD5 diff)
+        for (const item of gameEntries) {
+          const localFile = await readMirrorFileCaseInsensitive(
+            activeGameMirrorDir,
+            item.relPath,
+          );
+          if (localFile) {
+            const sizeMatches =
+              Number(item.file.size) === localFile.bytes.byteLength;
+            const md5Matches =
+              sizeMatches &&
+              Boolean(item.file.md5Checksum) &&
+              md5Hex(localFile.bytes) === item.file.md5Checksum!.toLowerCase();
+
+            if (md5Matches) {
+              readyFiles.set(item.relPath, localFile.bytes);
+            } else {
+              const remoteMs = item.file.modifiedTime
+                ? Date.parse(item.file.modifiedTime)
+                : 0;
+              if (remoteMs > 0 && localFile.lastModified > remoteMs + 5000) {
+                // Local disk has a newer save (e.g. played locally / native DOSBox) -> keep & sync up to Drive
+                readyFiles.set(item.relPath, localFile.bytes);
+                toPushLocalNewer.push({ item, bytes: localFile.bytes });
+              } else {
+                // Google Drive is newer -> pull into local mirror folder
+                toDownload.push(item);
+              }
+            }
+          } else {
+            toDownload.push(item);
+          }
         }
-      }
 
-      if (toDownload.length > 0) {
-        let downloaded = 0;
-        const total = toDownload.length;
-        onProgress?.({
-          phase: "downloading",
-          loaded: 0,
-          total,
-          message: `Google Drive에서 파일 내려받는 중... (${total}개)`,
-        });
-
-        await runWithConcurrency(toDownload, 6, async (item) => {
-          const bytes = await downloadDriveFileBytes(item.file.id);
-          readyFiles.set(item.relPath, bytes);
-          await putCachedDriveFile({
-            gameId: game.id,
-            relPath: item.relPath,
-            fileId: item.file.id,
-            md5Checksum: item.file.md5Checksum,
-            modifiedTime: item.file.modifiedTime,
-            size: bytes.byteLength,
-            bytes,
-          });
-          downloaded += 1;
+        if (toDownload.length > 0) {
+          let downloaded = 0;
+          const total = toDownload.length;
           onProgress?.({
             phase: "downloading",
-            loaded: downloaded,
+            loaded: 0,
             total,
-            message: `Google Drive → 로컬 캐시 다운로드 중... (${item.relPath})`,
+            message: `Google Drive → 로컬 폴더로 내려받는 중... (${total}개)`,
           });
-        });
+
+          await runWithConcurrency(toDownload, 6, async (item) => {
+            const bytes = await downloadDriveFileBytes(item.file.id);
+            readyFiles.set(item.relPath, bytes);
+            await writeMirrorFileCaseInsensitive(
+              activeGameMirrorDir,
+              item.relPath,
+              bytes,
+              { backupInitial: false },
+            );
+            downloaded += 1;
+            onProgress?.({
+              phase: "downloading",
+              loaded: downloaded,
+              total,
+              message: `Google Drive → 로컬 폴더 저장 중... (${item.relPath})`,
+            });
+          });
+        }
+
+        if (toPushLocalNewer.length > 0) {
+          let pushed = 0;
+          const total = toPushLocalNewer.length;
+          onProgress?.({
+            phase: "restoring-saves",
+            loaded: 0,
+            total,
+            message: `로컬 최신 파일 → Google Drive 동기화 중... (${total}개)`,
+          });
+
+          await runWithConcurrency(toPushLocalNewer, 4, async ({ item, bytes }) => {
+            const updatedMeta = await updateDriveFileBytes(
+              item.file.id,
+              bytes,
+              guessMimeType(item.relPath),
+            );
+            remoteFilesByUpperPath.set(item.relPath.toUpperCase(), {
+              relPath: item.relPath,
+              file: updatedMeta,
+            });
+            pushed += 1;
+            onProgress?.({
+              phase: "restoring-saves",
+              loaded: pushed,
+              total,
+              message: `로컬 최신 파일 → Google Drive 동기화 중... (${item.relPath})`,
+            });
+          });
+        }
+      } else {
+        // Default: browser IndexedDB local cache
+        const localCache = await getCachedDriveGameFiles(game.id);
+
+        for (const item of gameEntries) {
+          const cached = localCache.get(item.relPath);
+          if (isCacheFresh(cached, item.file) && cached) {
+            readyFiles.set(item.relPath, cached.bytes);
+          } else {
+            toDownload.push(item);
+          }
+        }
+
+        if (toDownload.length > 0) {
+          let downloaded = 0;
+          const total = toDownload.length;
+          onProgress?.({
+            phase: "downloading",
+            loaded: 0,
+            total,
+            message: `Google Drive에서 파일 내려받는 중... (${total}개)`,
+          });
+
+          await runWithConcurrency(toDownload, 6, async (item) => {
+            const bytes = await downloadDriveFileBytes(item.file.id);
+            readyFiles.set(item.relPath, bytes);
+            await putCachedDriveFile({
+              gameId: game.id,
+              relPath: item.relPath,
+              fileId: item.file.id,
+              md5Checksum: item.file.md5Checksum,
+              modifiedTime: item.file.modifiedTime,
+              size: bytes.byteLength,
+              bytes,
+            });
+            downloaded += 1;
+            onProgress?.({
+              phase: "downloading",
+              loaded: downloaded,
+              total,
+              message: `Google Drive → 로컬 캐시 다운로드 중... (${item.relPath})`,
+            });
+          });
+        }
       }
 
       onProgress?.({
@@ -821,7 +952,9 @@ export function createGoogleDriveRuntimeSource(
         total: gameEntries.length,
         message:
           toDownload.length === 0
-            ? "로컬 캐시에서 DOS 디스크로 불러오는 중..."
+            ? activeGameMirrorDir
+              ? "로컬 캐시 폴더에서 DOS 디스크로 불러오는 중..."
+              : "로컬 캐시에서 DOS 디스크로 불러오는 중..."
             : "DOS 가상 디스크에 배치하는 중...",
       });
 
@@ -847,16 +980,25 @@ export function createGoogleDriveRuntimeSource(
       const existing = remoteFilesByUpperPath.get(cleanRel.toUpperCase());
       const finalRelPath = existing?.relPath || cleanRel;
 
-      // 1. Save immediately into local IndexedDB cache so progress is never lost
-      await putCachedDriveFile({
-        gameId: game.id,
-        relPath: finalRelPath,
-        fileId: existing?.file.id || "",
-        md5Checksum: undefined,
-        modifiedTime: new Date().toISOString(),
-        size: bytes.byteLength,
-        bytes,
-      });
+      // 1. Persist locally first (real local mirror folder if configured, otherwise IndexedDB)
+      if (activeGameMirrorDir) {
+        await writeMirrorFileCaseInsensitive(
+          activeGameMirrorDir,
+          finalRelPath,
+          bytes,
+          { backupInitial: true },
+        );
+      } else {
+        await putCachedDriveFile({
+          gameId: game.id,
+          relPath: finalRelPath,
+          fileId: existing?.file.id || "",
+          md5Checksum: undefined,
+          modifiedTime: new Date().toISOString(),
+          size: bytes.byteLength,
+          bytes,
+        });
+      }
 
       // 2. Push changed file back to the user's Google Drive
       const parts = finalRelPath.split("/").filter(Boolean);
@@ -875,27 +1017,37 @@ export function createGoogleDriveRuntimeSource(
         updatedMeta = await uploadNewDriveFile(parentId, fileName, bytes, mime);
       }
 
-      // 3. Refresh in-memory map & local cache with authoritative Drive checksum/id
+      // 3. Refresh in-memory map & IndexedDB metadata if not using disk mirror
       remoteFilesByUpperPath.set(finalRelPath.toUpperCase(), {
         relPath: finalRelPath,
         file: updatedMeta,
       });
 
-      await putCachedDriveFile({
-        gameId: game.id,
-        relPath: finalRelPath,
-        fileId: updatedMeta.id,
-        md5Checksum: updatedMeta.md5Checksum,
-        modifiedTime: updatedMeta.modifiedTime,
-        size: bytes.byteLength,
-        bytes,
-      });
+      if (!activeGameMirrorDir) {
+        await putCachedDriveFile({
+          gameId: game.id,
+          relPath: finalRelPath,
+          fileId: updatedMeta.id,
+          md5Checksum: updatedMeta.md5Checksum,
+          modifiedTime: updatedMeta.modifiedTime,
+          size: bytes.byteLength,
+          bytes,
+        });
+      }
 
       return { relPath: finalRelPath };
     },
 
     async readSavedFile(relPath: string): Promise<Uint8Array | null> {
       const cleanRel = relPath.replace(/^\/+/, "");
+      if (activeGameMirrorDir) {
+        const mirrored = await readMirrorFileCaseInsensitive(
+          activeGameMirrorDir,
+          cleanRel,
+        );
+        if (mirrored) return mirrored.bytes;
+      }
+
       const exact = await getCachedDriveFile(game.id, cleanRel);
       if (exact) return exact.bytes;
 
@@ -948,13 +1100,22 @@ export function createGoogleDriveRuntimeSource(
               : folderId;
           await uploadNewDriveFile(parentId, fileName, backupBytes, mime);
         }
+        if (activeGameMirrorDir) {
+          await writeMirrorFileCaseInsensitive(
+            activeGameMirrorDir,
+            backup.relPath,
+            backupBytes,
+            { backupInitial: false },
+          );
+        }
       }
 
       await deleteCachedDriveGame(game.id);
 
       return {
-        message:
-          "Google Drive 세이브가 초기 상태로 복원되었습니다. 런처에서 다시 실행하세요.",
+        message: activeGameMirrorDir
+          ? "로컬 폴더와 Google Drive 세이브가 초기 상태로 복원되었습니다. 런처에서 다시 실행하세요."
+          : "Google Drive 세이브가 초기 상태로 복원되었습니다. 런처에서 다시 실행하세요.",
       };
     },
   };
