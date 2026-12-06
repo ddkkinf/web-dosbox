@@ -1382,17 +1382,19 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                             >
                               ☁️ 내 Google 계정으로 로그인
                             </button>
-                            <button
-                              type="button"
-                              data-skip-auto-reconnect="true"
-                              onClick={() => {
-                                setClientIdInput(getConfiguredGoogleClientId());
-                                setShowDriveConfigModal(true);
-                              }}
-                              class="px-4 py-2.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 text-xs font-semibold transition-colors"
-                            >
-                              ⚙️ OAuth Client ID 설정
-                            </button>
+                            {!getBuiltInGoogleClientId() && (
+                              <button
+                                type="button"
+                                data-skip-auto-reconnect="true"
+                                onClick={() => {
+                                  setClientIdInput(getConfiguredGoogleClientId());
+                                  setShowDriveConfigModal(true);
+                                }}
+                                class="px-4 py-2.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 text-xs font-semibold transition-colors"
+                              >
+                                ⚙️ OAuth Client ID 설정
+                              </button>
+                            )}
                           </div>
                         </>
                       ) : (

@@ -385,7 +385,7 @@ export async function uploadFileListToGoogleDrive(
 }
 
 async function uploadEntriesToGoogleDrive(
-  targetFolderName: string,
+  pickedFolderName: string,
   entries: LocalFileToUpload[],
   onProgress?: (progress: DriveUploadProgress) => void,
 ): Promise<{ uploaded: number; skipped: number; total: number }> {
@@ -397,10 +397,19 @@ async function uploadEntriesToGoogleDrive(
     GOOGLE_DRIVE_ROOT_FOLDER_NAME,
     "root",
   );
-  const targetFolder = await findOrCreateDriveFolder(
-    targetFolderName,
-    rootFolder.id,
-  );
+
+  // If the picked folder directly contains a game (e.g. sam3/MAIN.EXE), place it at
+  // Web-DOSBox/<pickedFolderName>/. Otherwise (e.g. picking ~/games/dos-box with multiple
+  // game/group subfolders), mirror its subfolders directly under Web-DOSBox/.
+  const isSingleGameFolder = entries.some((entry) => {
+    if (entry.relPath.includes("/")) return false;
+    const lower = entry.relPath.toLowerCase();
+    return lower === "game.json" || isExecutable(entry.relPath);
+  });
+
+  const targetFolder = isSingleGameFolder
+    ? await findOrCreateDriveFolder(pickedFolderName, rootFolder.id)
+    : rootFolder;
 
   // Check existing files in the destination folder to allow fast resume / avoid duplicates
   const existingTree = await listDriveFolderTreeRecursive(targetFolder.id);

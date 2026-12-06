@@ -15,6 +15,8 @@ export interface GoogleAuthSession {
 const GIS_SCRIPT_URL = "https://accounts.google.com/gsi/client";
 const CLIENT_ID_STORAGE_KEY = "web-dosbox-google-client-id";
 const AUTH_SESSION_STORAGE_KEY = "web-dosbox-google-auth-session";
+const DEFAULT_GOOGLE_CLIENT_ID =
+  "270936574452-d6f286kfjpvtnk1dl8ab84c7jfi93e75.apps.googleusercontent.com";
 
 // Non-sensitive scopes: no paid CASA audit required for public deployment.
 // Each user only accesses files created/opened by this app inside their own Google Drive.
@@ -61,7 +63,10 @@ function persistSessionToStorage(session: GoogleAuthSession | null): void {
 }
 
 export function getBuiltInGoogleClientId(): string {
-  return (import.meta.env.VITE_GOOGLE_CLIENT_ID || "").trim();
+  return (
+    (import.meta.env.VITE_GOOGLE_CLIENT_ID || "").trim() ||
+    DEFAULT_GOOGLE_CLIENT_ID
+  );
 }
 
 export function getConfiguredGoogleClientId(): string {
