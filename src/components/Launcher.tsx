@@ -20,15 +20,19 @@ import {
   getConfiguredGoogleClientId,
   getGoogleAuthSession,
   getGoogleUserProfile,
+  getLastSignedInGoogleUser,
   getSavedGoogleLoginHint,
   hasCustomGoogleClientId,
   hasFileSystemAccessApi,
+  loadGoogleIdentityServices,
+  loadPersistedGoogleDriveCatalog,
   loadPersistedRootDirHandle,
   resolveRuntimeSource,
   scanDirectoryHandleForGames,
   scanFileListForGames,
   scanGoogleDriveGames,
   setCustomGoogleClientId,
+  trySilentGoogleReconnect,
   uploadDirectoryHandleToGoogleDrive,
   uploadFileListToGoogleDrive,
 } from "../sources";
@@ -127,7 +131,14 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     () => getGoogleUserProfile() ?? initialDriveSession?.user ?? null,
   );
   const [isDriveConnected, setIsDriveConnected] = useState<boolean>(() =>
-    Boolean(getGoogleAuthSession() || initialDriveSession),
+    Boolean(
+      getGoogleAuthSession() ||
+        initialDriveSession ||
+        getLastSignedInGoogleUser(),
+    ),
+  );
+  const [pendingDriveReconnect, setPendingDriveReconnect] = useState<boolean>(
+    () => Boolean(!getGoogleAuthSession() && getLastSignedInGoogleUser()),
   );
   const [driveUploadProgress, setDriveUploadProgress] =
     useState<DriveUploadProgress | null>(null);
@@ -254,6 +265,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
       if (!mountedRef.current) return;
       setGoogleUser(session.user);
       setIsDriveConnected(true);
+      setPendingDriveReconnect(false);
       persistStorageMode("google-drive");
       setStorageMode("google-drive");
       const scanned = await scanGoogleDriveGames();
@@ -282,6 +294,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     if (!mountedRef.current) return;
     setGoogleUser(null);
     setIsDriveConnected(false);
+    setPendingDriveReconnect(false);
     if (storageMode === "google-drive") {
       setGames([]);
       setDisplayDir(`Google Drive/${GOOGLE_DRIVE_ROOT_FOLDER_NAME}`);
@@ -303,10 +316,24 @@ export function Launcher({ onSelectGame }: LauncherProps) {
           setDisplayDir(cachedDrive.displayDir);
           setGoogleUser(cachedDrive.user ?? getGoogleUserProfile());
           setIsDriveConnected(true);
+          setPendingDriveReconnect(!getGoogleAuthSession());
           return;
         }
+        const persistedCatalog = await loadPersistedGoogleDriveCatalog();
+        if (persistedCatalog && mountedRef.current) {
+          setGames(persistedCatalog.games);
+          setDisplayDir(persistedCatalog.displayDir);
+          setGoogleUser(persistedCatalog.user ?? getGoogleUserProfile());
+          setIsDriveConnected(true);
+        }
         if (getGoogleAuthSession()) {
+          setPendingDriveReconnect(false);
           await loadGoogleDriveGames();
+          return;
+        }
+        if (getLastSignedInGoogleUser()) {
+          setIsDriveConnected(true);
+          setPendingDriveReconnect(true);
           return;
         }
         setGames([]);
@@ -473,15 +500,40 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     }
   }, [clientIdInput, handleGoogleSignIn]);
 
-  // Unified initial boot: reuse in-memory session or immediately try connecting persisted IndexedDB handle
+  // Unified initial boot: preload GIS script and restore active Google Drive or local folder session
   useEffect(() => {
     let mounted = true;
+    loadGoogleIdentityServices().catch(() => {
+      // Ignore preload errors (will retry on explicit sign-in)
+    });
+
     (async () => {
       if (storageMode === "google-drive") {
         const probe = await fetchLocalServerGames();
         if (mounted) setIsStaticHost(Boolean(probe.isStaticHost));
-        if (!getCachedGoogleDriveSession() && getGoogleAuthSession()) {
-          await loadGoogleDriveGames();
+
+        const cachedMem = getCachedGoogleDriveSession();
+        if (!cachedMem) {
+          const persistedCatalog = await loadPersistedGoogleDriveCatalog();
+          if (persistedCatalog && mounted) {
+            setGames(persistedCatalog.games);
+            setDisplayDir(persistedCatalog.displayDir);
+            setGoogleUser(persistedCatalog.user ?? getGoogleUserProfile());
+            setIsDriveConnected(true);
+          }
+        }
+
+        if (getGoogleAuthSession()) {
+          if (mounted) setPendingDriveReconnect(false);
+          if (!cachedMem) {
+            await loadGoogleDriveGames();
+          }
+        } else if (getLastSignedInGoogleUser()) {
+          // Access token expired after 1 hour -> arm silent refresh on first user gesture
+          if (mounted) {
+            setIsDriveConnected(true);
+            setPendingDriveReconnect(true);
+          }
         }
         return;
       }
@@ -550,6 +602,98 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // When Google access token expired (>1h) for a previously signed-in user,
+  // silently refresh the token on the very first click/key gesture so login feels persistent.
+  useEffect(() => {
+    if (storageMode !== "google-drive" || !pendingDriveReconnect) return;
+    let active = true;
+
+    const cleanup = () => {
+      window.removeEventListener("click", onClick, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+
+    const triggerSilentRefresh = () => {
+      if (!active) return;
+      active = false;
+      cleanup();
+      setPendingDriveReconnect(false);
+
+      // GIS script is preloaded, so requestAccessToken runs inside the user gesture
+      trySilentGoogleReconnect()
+        .then(async (session) => {
+          if (!mountedRef.current) return;
+          if (session) {
+            setGoogleUser(session.user ?? getGoogleUserProfile());
+            setIsDriveConnected(true);
+            await loadGoogleDriveGames();
+          } else {
+            // Token couldn't refresh silently (e.g. Google session signed out) -> show login prompt
+            setIsDriveConnected(false);
+          }
+        })
+        .catch(() => {
+          if (mountedRef.current) {
+            setIsDriveConnected(false);
+          }
+        });
+    };
+
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.("[data-skip-auto-reconnect]")) {
+        return;
+      }
+      triggerSilentRefresh();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === "Shift" ||
+        e.key === "Control" ||
+        e.key === "Alt" ||
+        e.key === "Meta" ||
+        e.key === "Tab" ||
+        e.key === "Escape"
+      ) {
+        return;
+      }
+      triggerSilentRefresh();
+    };
+
+    window.addEventListener("click", onClick, true);
+    window.addEventListener("keydown", onKeyDown, true);
+
+    return () => {
+      active = false;
+      cleanup();
+    };
+  }, [loadGoogleDriveGames, pendingDriveReconnect, storageMode]);
+
+  // Periodically check if the 1-hour Google access token is about to expire while the tab stays open
+  useEffect(() => {
+    if (storageMode !== "google-drive" || !isDriveConnected) return;
+    const checkExpiry = () => {
+      const session = getGoogleAuthSession();
+      if (!session || session.expiresAt - Date.now() < 3 * 60_000) {
+        if (getLastSignedInGoogleUser()) {
+          setPendingDriveReconnect(true);
+        }
+      }
+    };
+    const intervalId = window.setInterval(checkExpiry, 60_000);
+    const onVisChange = () => {
+      if (document.visibilityState === "visible") {
+        checkExpiry();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisChange);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisChange);
+    };
+  }, [isDriveConnected, storageMode]);
 
   // If browser requires a user gesture before showing the permission prompt,
   // automatically retry connecting on the very first click/key press anywhere.
@@ -1148,6 +1292,23 @@ export function Launcher({ onSelectGame }: LauncherProps) {
             )}
           </div>
         </div>
+
+        {/* Silent Google Session Refresh Banner */}
+        {storageMode === "google-drive" && pendingDriveReconnect && (
+          <div class="mb-4 px-4 py-2.5 rounded-xl border border-sky-700/50 bg-sky-950/30 text-xs text-sky-200 flex items-center justify-between gap-3 flex-wrap">
+            <span>
+              🔄 Google 로그인 세션 갱신 대기 중 ({googleUser?.email || "이전 계정"}) — 화면을 클릭하거나 게임을 실행하면 자동으로 재연결됩니다.
+            </span>
+            <button
+              type="button"
+              data-skip-auto-reconnect="true"
+              onClick={handleGoogleSignIn}
+              class="px-2.5 py-1 rounded bg-sky-500 hover:bg-sky-400 text-gray-950 font-bold text-[11px] shrink-0"
+            >
+              지금 재연결
+            </button>
+          </div>
+        )}
 
         {/* Drive Upload Progress Banner */}
         {driveUploadProgress && (

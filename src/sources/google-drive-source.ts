@@ -25,6 +25,7 @@ import {
 import {
   GoogleAuthSession,
   GoogleUserProfile,
+  ensureValidAccessToken,
   getGoogleAuthSession,
   getGoogleUserProfile,
   signInWithGoogle,
@@ -62,8 +63,93 @@ export interface DriveUploadProgress {
   currentFile: string;
 }
 
+const DRIVE_CATALOG_STORAGE_KEY = "web-dosbox-gdrive-catalog";
+
 let cachedDriveSession: CachedGoogleDriveSession | null = null;
 const gameFolderIdMap = new Map<string, string>();
+
+interface PersistedDriveCatalog {
+  rootFolderId: string;
+  rootFolderName: string;
+  displayDir: string;
+  userEmail?: string;
+  games: Array<Omit<GameConfig, "coverImage">>;
+}
+
+function persistDriveCatalog(session: CachedGoogleDriveSession | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (!session) {
+      window.localStorage.removeItem(DRIVE_CATALOG_STORAGE_KEY);
+      return;
+    }
+    const payload: PersistedDriveCatalog = {
+      rootFolderId: session.rootFolderId,
+      rootFolderName: session.rootFolderName,
+      displayDir: session.displayDir,
+      userEmail: session.user?.email,
+      games: session.games.map(({ coverImage: _cover, ...rest }) => rest),
+    };
+    window.localStorage.setItem(
+      DRIVE_CATALOG_STORAGE_KEY,
+      JSON.stringify(payload),
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+/**
+ * Rehydrates the last scanned Google Drive catalog from localStorage and restores
+ * cover thumbnails from IndexedDB cache so reloading the page shows games instantly.
+ */
+export async function loadPersistedGoogleDriveCatalog(): Promise<CachedGoogleDriveSession | null> {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(DRIVE_CATALOG_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedDriveCatalog;
+    if (!parsed?.games || !Array.isArray(parsed.games)) return null;
+
+    const currentUser = getGoogleUserProfile();
+    if (
+      parsed.userEmail &&
+      currentUser?.email &&
+      parsed.userEmail !== currentUser.email
+    ) {
+      return null;
+    }
+
+    const hydratedGames: GameConfig[] = [];
+    for (const item of parsed.games) {
+      let coverImage: string | undefined;
+      for (const candidate of COVER_CANDIDATES) {
+        const cachedCover = await getCachedDriveFile(item.id, candidate);
+        if (cachedCover) {
+          const blob = new Blob([cachedCover.bytes as unknown as BlobPart], {
+            type: guessMimeType(candidate),
+          });
+          coverImage = URL.createObjectURL(blob);
+          break;
+        }
+      }
+      if (item.gameFile.startsWith("gdrive://")) {
+        gameFolderIdMap.set(item.id, item.gameFile.slice("gdrive://".length));
+      }
+      hydratedGames.push({ ...item, coverImage });
+    }
+
+    return {
+      rootFolderId: parsed.rootFolderId,
+      rootFolderName: parsed.rootFolderName,
+      displayDir: parsed.displayDir,
+      user: currentUser,
+      games: hydratedGames,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export function getCachedGoogleDriveSession(): CachedGoogleDriveSession | null {
   return cachedDriveSession;
@@ -239,6 +325,7 @@ export async function connectGoogleDriveAccount(options?: {
 
 export async function disconnectGoogleDriveAccount(): Promise<void> {
   clearCachedGoogleDriveSession();
+  persistDriveCatalog(null);
   await signOutGoogle();
 }
 
@@ -307,6 +394,7 @@ export async function scanGoogleDriveGames(): Promise<CachedGoogleDriveSession> 
     games: cleanGames,
   };
   cachedDriveSession = session;
+  persistDriveCatalog(session);
   return session;
 }
 
@@ -552,6 +640,14 @@ export function createGoogleDriveRuntimeSource(
       dosFs: any,
       onProgress?: (progress: MountProgress) => void,
     ) {
+      onProgress?.({
+        phase: "downloading",
+        message: "Google Drive 연결을 확인하는 중...",
+      });
+
+      // Proactively ensure at least 15 minutes remain on the access token when starting a play session
+      await ensureValidAccessToken(15 * 60_000);
+
       onProgress?.({
         phase: "downloading",
         message: "Google Drive 변경 사항을 확인하는 중...",

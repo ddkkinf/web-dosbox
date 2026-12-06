@@ -15,6 +15,7 @@ export interface GoogleAuthSession {
 const GIS_SCRIPT_URL = "https://accounts.google.com/gsi/client";
 const CLIENT_ID_STORAGE_KEY = "web-dosbox-google-client-id";
 const AUTH_SESSION_STORAGE_KEY = "web-dosbox-google-auth-session";
+const LAST_USER_STORAGE_KEY = "web-dosbox-google-last-user";
 const LOGIN_HINT_STORAGE_KEY = "web-dosbox-google-login-hint";
 const DEFAULT_GOOGLE_CLIENT_ID =
   "270936574452-d6f286kfjpvtnk1dl8ab84c7jfi93e75.apps.googleusercontent.com";
@@ -28,16 +29,21 @@ const GOOGLE_DRIVE_SCOPES = [
 ].join(" ");
 
 let gisLoadPromise: Promise<void> | null = null;
+let inFlightAuthPromise: Promise<GoogleAuthSession> | null = null;
 let currentSession: GoogleAuthSession | null = restoreSessionFromStorage();
 
 function restoreSessionFromStorage(): GoogleAuthSession | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = window.sessionStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+    // Prefer localStorage so login persists across reloads and reopening tabs
+    const raw =
+      window.localStorage.getItem(AUTH_SESSION_STORAGE_KEY) ||
+      window.sessionStorage.getItem(AUTH_SESSION_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as GoogleAuthSession;
     if (!parsed?.accessToken || !parsed?.expiresAt) return null;
     if (Date.now() >= parsed.expiresAt - 15_000) {
+      window.localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
       window.sessionStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
       return null;
     }
@@ -51,12 +57,39 @@ function persistSessionToStorage(session: GoogleAuthSession | null): void {
   if (typeof window === "undefined") return;
   try {
     if (!session) {
+      window.localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
       window.sessionStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
     } else {
-      window.sessionStorage.setItem(
-        AUTH_SESSION_STORAGE_KEY,
-        JSON.stringify(session),
-      );
+      const serialized = JSON.stringify(session);
+      window.localStorage.setItem(AUTH_SESSION_STORAGE_KEY, serialized);
+      window.sessionStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getLastSignedInGoogleUser(): GoogleUserProfile | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(LAST_USER_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as GoogleUserProfile;
+    return parsed?.email ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastSignedInGoogleUser(user: GoogleUserProfile | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (user?.email) {
+      window.localStorage.setItem(LAST_USER_STORAGE_KEY, JSON.stringify(user));
+      window.localStorage.setItem(LOGIN_HINT_STORAGE_KEY, user.email);
+    } else {
+      window.localStorage.removeItem(LAST_USER_STORAGE_KEY);
+      window.localStorage.removeItem(LOGIN_HINT_STORAGE_KEY);
     }
   } catch {
     // Ignore storage errors
@@ -108,15 +141,33 @@ export function hasCustomGoogleClientId(): boolean {
 }
 
 export function getGoogleAuthSession(): GoogleAuthSession | null {
+  if (!currentSession) {
+    currentSession = restoreSessionFromStorage();
+  }
   if (!currentSession) return null;
   if (Date.now() >= currentSession.expiresAt - 15_000) {
+    currentSession = null;
+    persistSessionToStorage(null);
     return null;
   }
   return currentSession;
 }
 
 export function getGoogleUserProfile(): GoogleUserProfile | null {
-  return currentSession?.user ?? null;
+  return getGoogleAuthSession()?.user ?? getLastSignedInGoogleUser();
+}
+
+export function getSavedGoogleLoginHint(): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  try {
+    return (
+      window.localStorage.getItem(LOGIN_HINT_STORAGE_KEY)?.trim() ||
+      getLastSignedInGoogleUser()?.email ||
+      undefined
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 export function loadGoogleIdentityServices(): Promise<void> {
@@ -188,119 +239,127 @@ async function fetchUserProfile(
   }
 }
 
-export function getSavedGoogleLoginHint(): string | undefined {
-  if (typeof window === "undefined") return undefined;
-  try {
-    return (
-      window.localStorage.getItem(LOGIN_HINT_STORAGE_KEY)?.trim() || undefined
-    );
-  } catch {
-    return undefined;
-  }
-}
-
-function saveGoogleLoginHint(email: string | null): void {
-  if (typeof window === "undefined") return;
-  try {
-    if (email) {
-      window.localStorage.setItem(LOGIN_HINT_STORAGE_KEY, email);
-    } else {
-      window.localStorage.removeItem(LOGIN_HINT_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage errors
-  }
-}
-
 export async function signInWithGoogle(options?: {
   prompt?: "" | "consent" | "select_account";
 }): Promise<GoogleAuthSession> {
-  const clientId = getConfiguredGoogleClientId();
-  if (!clientId) {
-    throw new Error(
-      "Google OAuth Client ID가 설정되지 않았습니다. 설정에서 Client ID를 입력하거나 VITE_GOOGLE_CLIENT_ID를 구성해 주세요.",
-    );
+  if (inFlightAuthPromise) {
+    return inFlightAuthPromise;
   }
 
-  await loadGoogleIdentityServices();
+  const run = async (): Promise<GoogleAuthSession> => {
+    const clientId = getConfiguredGoogleClientId();
+    if (!clientId) {
+      throw new Error(
+        "Google OAuth Client ID가 설정되지 않았습니다. 설정에서 Client ID를 입력하거나 VITE_GOOGLE_CLIENT_ID를 구성해 주세요.",
+      );
+    }
 
-  const googleOauth2 = (window as any).google?.accounts?.oauth2;
-  if (!googleOauth2?.initTokenClient) {
-    throw new Error("Google OAuth2 클라이언트를 초기화할 수 없습니다.");
-  }
+    await loadGoogleIdentityServices();
 
-  const loginHint = getSavedGoogleLoginHint();
+    const googleOauth2 = (window as any).google?.accounts?.oauth2;
+    if (!googleOauth2?.initTokenClient) {
+      throw new Error("Google OAuth2 클라이언트를 초기화할 수 없습니다.");
+    }
 
-  const tokenResp = await new Promise<{
-    access_token: string;
-    expires_in: number;
-  }>((resolve, reject) => {
-    const tokenClient = googleOauth2.initTokenClient({
-      client_id: clientId,
-      scope: GOOGLE_DRIVE_SCOPES,
-      ...(loginHint ? { hint: loginHint } : {}),
-      callback: (resp: any) => {
-        if (resp?.error) {
-          const desc = resp.error_description || resp.error;
-          reject(new Error(`Google 로그인 실패: ${desc}`));
-          return;
-        }
-        if (!resp?.access_token) {
-          reject(new Error("Google 액세스 토큰을 받지 못했습니다."));
-          return;
-        }
-        resolve({
-          access_token: resp.access_token,
-          expires_in: Number(resp.expires_in) || 3600,
-        });
-      },
-      error_callback: (err: any) => {
-        if (err?.type === "popup_closed") {
-          reject(new Error("Google 로그인 창이 닫혔습니다."));
-        } else if (err?.type === "popup_failed_to_open") {
-          reject(
-            new Error(
-              "팝업이 차단되었습니다. 브라우저 팝업 허용 후 다시 시도해 주세요.",
-            ),
-          );
-        } else {
-          reject(new Error("Google 로그인 중 오류가 발생했습니다."));
-        }
-      },
+    const loginHint = getSavedGoogleLoginHint();
+
+    const tokenResp = await new Promise<{
+      access_token: string;
+      expires_in: number;
+    }>((resolve, reject) => {
+      const tokenClient = googleOauth2.initTokenClient({
+        client_id: clientId,
+        scope: GOOGLE_DRIVE_SCOPES,
+        ...(loginHint ? { hint: loginHint } : {}),
+        callback: (resp: any) => {
+          if (resp?.error) {
+            const desc = resp.error_description || resp.error;
+            reject(new Error(`Google 로그인 실패: ${desc}`));
+            return;
+          }
+          if (!resp?.access_token) {
+            reject(new Error("Google 액세스 토큰을 받지 못했습니다."));
+            return;
+          }
+          resolve({
+            access_token: resp.access_token,
+            expires_in: Number(resp.expires_in) || 3600,
+          });
+        },
+        error_callback: (err: any) => {
+          if (err?.type === "popup_closed") {
+            reject(new Error("Google 로그인 창이 닫혔습니다."));
+          } else if (err?.type === "popup_failed_to_open") {
+            reject(
+              new Error(
+                "팝업이 차단되었습니다. 브라우저 팝업 허용 후 다시 시도해 주세요.",
+              ),
+            );
+          } else {
+            reject(new Error("Google 로그인 중 오류가 발생했습니다."));
+          }
+        },
+      });
+
+      tokenClient.requestAccessToken({
+        prompt:
+          options?.prompt ??
+          (currentSession || loginHint ? "" : "select_account"),
+      });
     });
 
-    tokenClient.requestAccessToken({
-      prompt:
-        options?.prompt ??
-        (currentSession || loginHint ? "" : "select_account"),
-    });
-  });
+    const user =
+      (await fetchUserProfile(tokenResp.access_token)) ??
+      currentSession?.user ??
+      getLastSignedInGoogleUser() ??
+      null;
 
-  const user =
-    (await fetchUserProfile(tokenResp.access_token)) ??
-    currentSession?.user ??
-    null;
+    if (user?.email) {
+      saveLastSignedInGoogleUser(user);
+    }
 
-  if (user?.email) {
-    saveGoogleLoginHint(user.email);
-  }
-
-  const session: GoogleAuthSession = {
-    accessToken: tokenResp.access_token,
-    expiresAt: Date.now() + tokenResp.expires_in * 1000,
-    user,
+    const session: GoogleAuthSession = {
+      accessToken: tokenResp.access_token,
+      expiresAt: Date.now() + tokenResp.expires_in * 1000,
+      user,
+    };
+    currentSession = session;
+    persistSessionToStorage(session);
+    return session;
   };
-  currentSession = session;
-  persistSessionToStorage(session);
-  return session;
+
+  inFlightAuthPromise = run().finally(() => {
+    inFlightAuthPromise = null;
+  });
+  return inFlightAuthPromise;
 }
 
-export async function ensureValidAccessToken(): Promise<string> {
-  if (currentSession && Date.now() < currentSession.expiresAt - 60_000) {
-    return currentSession.accessToken;
+/**
+ * Attempts a silent token refresh for a previously signed-in account.
+ * Returns null instead of throwing if blocked by browser popup policy.
+ */
+export async function trySilentGoogleReconnect(): Promise<GoogleAuthSession | null> {
+  const existing = getGoogleAuthSession();
+  if (existing) return existing;
+  if (!getLastSignedInGoogleUser() || !getConfiguredGoogleClientId()) {
+    return null;
+  }
+  try {
+    return await signInWithGoogle({ prompt: "" });
+  } catch {
+    return null;
+  }
+}
+
+export async function ensureValidAccessToken(
+  minRemainingMs = 60_000,
+): Promise<string> {
+  const existing = getGoogleAuthSession();
+  if (existing && Date.now() < existing.expiresAt - minRemainingMs) {
+    return existing.accessToken;
   }
 
-  // Try silent refresh first; fall back to interactive consent if needed
+  // Try silent refresh first; fall back to interactive prompt if needed
   try {
     const refreshed = await signInWithGoogle({ prompt: "" });
     return refreshed.accessToken;
@@ -318,7 +377,7 @@ export function clearAccessToken(): void {
 export async function signOutGoogle(): Promise<void> {
   const token = currentSession?.accessToken;
   clearAccessToken();
-  saveGoogleLoginHint(null);
+  saveLastSignedInGoogleUser(null);
 
   if (token && (window as any).google?.accounts?.oauth2?.revoke) {
     await new Promise<void>((resolve) => {
