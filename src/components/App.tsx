@@ -1,20 +1,22 @@
 import { useState } from "preact/hooks";
-import { GameConfig } from "../config/games";
+import { LaunchGameSession } from "../sources";
 import { Game } from "./Game";
 import { Launcher } from "./Launcher";
 
 export function App() {
-  const [selectedGame, setSelectedGame] = useState<GameConfig | null>(null);
+  const [selectedSession, setSelectedSession] =
+    useState<LaunchGameSession | null>(null);
 
   return (
     <div class="app-root">
-      {selectedGame ? (
+      {selectedSession ? (
         <Game
-          game={selectedGame}
-          onExit={() => setSelectedGame(null)}
+          game={selectedSession.game}
+          source={selectedSession.source}
+          onExit={() => setSelectedSession(null)}
         />
       ) : (
-        <Launcher onSelectGame={setSelectedGame} />
+        <Launcher onSelectGame={setSelectedSession} />
       )}
     </div>
   );

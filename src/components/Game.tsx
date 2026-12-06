@@ -4,14 +4,15 @@ import { saveAs } from "file-saver";
 import nipple from "nipplejs";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 
-import {
-  GameConfig,
-  resetLocalGameFiles,
-  uploadLocalGameFile,
-} from "../config/games";
 import { createDos } from "../dos/create-dos";
 import {
+  readDosFsFileCaseInsensitive,
+  watchDosFsDirectoryChanges,
+  writeDosFsFileCaseInsensitive,
+} from "../dos/dos-fs";
+import {
   applyHighRewardFixes,
+  isHighRewardGame,
   resolveHighRewardMouseYScale,
 } from "../dos/high-reward";
 import {
@@ -21,22 +22,7 @@ import {
   getBlockedHandler,
   restoreAddEventListener,
 } from "../event";
-import {
-  IdbFileSystem,
-  createIdbFileSystem,
-} from "../fs/create-idb-file-system";
-import {
-  extractBrowserDirToDosFs,
-  getBrowserGameDirHandle,
-  resetBrowserDirFiles,
-  writeBrowserDirFile,
-} from "../fs/browser-local-dir";
-import {
-  extractLocalBundleToDosFs,
-  readDosFsFileCaseInsensitive,
-  watchDosFsDirectoryChanges,
-  writeDosFsFileCaseInsensitive,
-} from "../fs/local-dir-sync";
+import { GameConfig, GameRuntimeSource, MountProgress } from "../sources";
 import { VirtualKeyboard } from "./VirtualKeyboard";
 
 const JOYSTICK_MAPS = [
@@ -258,10 +244,11 @@ const PRINCE_NUMPAD_TO_NAV: Record<number, number> = {
 
 export interface GameProps {
   game: GameConfig;
+  source: GameRuntimeSource;
   onExit: () => void;
 }
 
-export function Game({ game, onExit }: GameProps) {
+export function Game({ game, source, onExit }: GameProps) {
   const [width, setWidth] = useState(640);
   const [height, setHeight] = useState(480);
 
@@ -278,7 +265,7 @@ export function Game({ game, onExit }: GameProps) {
       game.id.toLowerCase().includes("prince") ||
       game.entry.toUpperCase() === "KOEI.COM",
   );
-  const isNativeAutolock = Boolean(game.useMouse);
+  const isNativeAutolock = game.useMouse ?? isHighRewardGame(game);
   const [isPointerLocked, setIsPointerLocked] = useState(false);
   const [autoLockMouse, setAutoLockMouse] = useState<boolean>(isNativeAutolock);
   const [mouseSens, setMouseSens] = useState<number>(() => {
@@ -377,12 +364,12 @@ export function Game({ game, onExit }: GameProps) {
 
   const dosFsRef = useRef<any>(null);
   const ciRef = useRef<any>(null);
-  const database = useRef<IdbFileSystem>();
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
 
-  const isLocalDir = game.sourceType === "local-dir";
-  const isBrowserDir = game.sourceType === "browser-dir";
   const saveFile = game.saveFile || "SAVE.DAT";
-  const modId = game.id;
+  const [mountProgress, setMountProgress] = useState<MountProgress | null>(
+    null,
+  );
 
   const [toastMessage, setToastMessage] = useState<string | undefined>();
   const [innerToastMessage, setInnerToastMessage] = useState<
@@ -576,126 +563,47 @@ export function Game({ game, onExit }: GameProps) {
         if (disposed) return;
         dosFsRef.current = fs;
 
-        if (isLocalDir) {
-          await extractLocalBundleToDosFs(fs, game.gameFile);
-          if (disposed) return;
-          applyHighRewardFixes(fs, game);
-
-          stopWatcher = watchDosFsDirectoryChanges(fs, async (changedFiles) => {
-            try {
-              const savedNames: string[] = [];
-              for (const item of changedFiles) {
-                const res = await uploadLocalGameFile(
-                  game.id,
-                  item.relPath,
-                  item.bytes,
-                );
-                savedNames.push(res.relPath);
-              }
-              setToastMessage(
-                `로컬 폴더에 저장됨: ${savedNames.join(", ")}`,
-              );
-              isClearExit.current = true;
-              setTimeout(() => {
-                isClearExit.current = false;
-              }, 5000);
-            } catch (err) {
-              console.error("Local save sync error:", err);
-              setToastMessage("로컬 세이브 동기화 중 오류가 발생했습니다.");
-            }
-          });
-        } else if (isBrowserDir) {
-          await extractBrowserDirToDosFs(fs, game.id);
-          if (disposed) return;
-          applyHighRewardFixes(fs, game);
-
-          const hasWritableHandle = !!getBrowserGameDirHandle(game.id);
-          const db = !hasWritableHandle
-            ? (database.current = await createIdbFileSystem(modId, 1))
-            : undefined;
-
-          if (db) {
-            const savedEntries = await db.loadAll();
-            for (const item of savedEntries) {
-              writeDosFsFileCaseInsensitive(fs, item.key, item.data);
-            }
+        await source.mountToDosFs(fs, (progress) => {
+          if (!disposed) {
+            setMountProgress(progress);
           }
+        });
+        if (disposed) return;
+        setMountProgress(null);
+        applyHighRewardFixes(fs, game);
 
-          stopWatcher = watchDosFsDirectoryChanges(fs, async (changedFiles) => {
-            try {
-              const savedNames: string[] = [];
-              for (const item of changedFiles) {
-                if (hasWritableHandle) {
-                  const res = await writeBrowserDirFile(
-                    game.id,
-                    item.relPath,
-                    item.bytes,
-                  );
+        stopWatcher = watchDosFsDirectoryChanges(
+          fs,
+          (changedFiles) => {
+            saveQueueRef.current = saveQueueRef.current.then(async () => {
+              if (disposed) return;
+              try {
+                const savedNames: string[] = [];
+                for (const item of changedFiles) {
+                  const res = await source.saveFile(item.relPath, item.bytes);
                   savedNames.push(res.relPath);
-                } else if (db) {
-                  await db.save(item.relPath, item.bytes);
-                  savedNames.push(item.relPath);
+                }
+                if (!disposed && savedNames.length > 0) {
+                  setToastMessage(
+                    `${source.storageLabel}에 저장됨: ${savedNames.join(", ")}`,
+                  );
+                  isClearExit.current = true;
+                  setTimeout(() => {
+                    isClearExit.current = false;
+                  }, 5000);
+                }
+              } catch (err) {
+                console.error("Save sync error:", err);
+                if (!disposed) {
+                  setToastMessage(
+                    `${source.storageLabel} 세이브 동기화 중 오류가 발생했습니다.`,
+                  );
                 }
               }
-              setToastMessage(
-                hasWritableHandle
-                  ? `로컬 폴더에 직접 저장됨: ${savedNames.join(", ")}`
-                  : `브라우저에 세이브 저장됨: ${savedNames.join(", ")}`,
-              );
-              isClearExit.current = true;
-              setTimeout(() => {
-                isClearExit.current = false;
-              }, 5000);
-            } catch (err) {
-              console.error("Browser dir save sync error:", err);
-              setToastMessage("로컬 폴더 세이브 저장 중 오류가 발생했습니다.");
-            }
-          });
-        } else {
-          const db = (database.current = await createIdbFileSystem(modId, 1));
-          const extractUrl =
-            game.gameFile.startsWith("blob:") ||
-            game.gameFile.startsWith("http:") ||
-            game.gameFile.startsWith("https:") ||
-            game.gameFile.startsWith("/") ||
-            game.gameFile.startsWith("./")
-              ? game.gameFile
-              : `/static/game/${game.gameFile}`;
-          await fs.extract(extractUrl);
-          if (disposed) return;
-          applyHighRewardFixes(fs, game);
-
-          const savedEntries = await db.loadAll();
-          if (savedEntries.length > 0) {
-            for (const item of savedEntries) {
-              writeDosFsFileCaseInsensitive(fs, item.key, item.data);
-            }
-          } else if (saveFile) {
-            const saveFileBody = await db.load(saveFile);
-            if (saveFileBody) {
-              writeDosFsFileCaseInsensitive(fs, saveFile, saveFileBody);
-            }
-          }
-
-          stopWatcher = watchDosFsDirectoryChanges(fs, async (changedFiles) => {
-            try {
-              const savedNames: string[] = [];
-              for (const item of changedFiles) {
-                await db.save(item.relPath, item.bytes);
-                savedNames.push(item.relPath);
-              }
-              setToastMessage(
-                `브라우저에 세이브 저장됨: ${savedNames.join(", ")}`,
-              );
-              isClearExit.current = true;
-              setTimeout(() => {
-                isClearExit.current = false;
-              }, 5000);
-            } catch (err) {
-              console.error("Save error:", err);
-            }
-          });
-        }
+            });
+          },
+          { debounceMs: source.syncDebounceMs },
+        );
 
         const dosEntry = game.entry.replace(/\//g, "\\");
         const entryCmd = dosEntry.toUpperCase().endsWith(".BAT")
@@ -757,6 +665,7 @@ export function Game({ game, onExit }: GameProps) {
         });
       } catch (err) {
         restoreAddEventListener(document);
+        setMountProgress(null);
         console.error("Failed to start game:", err);
         setToastMessage(
           err instanceof Error
@@ -777,6 +686,7 @@ export function Game({ game, onExit }: GameProps) {
       } catch {
         // Ignore runtime exit errors
       }
+      source.dispose?.();
       document.removeEventListener("keydown", handleDocumentKeyDown);
       document.removeEventListener("keyup", handleDocumentKeyUp);
       window.removeEventListener("blur", releaseAllPressedKeys);
@@ -786,10 +696,7 @@ export function Game({ game, onExit }: GameProps) {
     };
   }, [
     game,
-    isLocalDir,
-    isBrowserDir,
-    modId,
-    saveFile,
+    source,
     handleResize,
     handleBeforeUnload,
     handleFullScreenChange,
@@ -831,21 +738,15 @@ export function Game({ game, onExit }: GameProps) {
     }
 
     try {
-      if (isLocalDir) {
-        await resetLocalGameFiles(game.id);
-        setToastMessage("로컬 세이브가 초기 상태로 복원되었습니다. 런처에서 다시 실행하세요.");
-      } else if (isBrowserDir && getBrowserGameDirHandle(game.id)) {
-        await resetBrowserDirFiles(game.id);
-        setToastMessage("로컬 폴더 세이브가 초기 상태로 복원되었습니다. 런처에서 다시 실행하세요.");
-      } else if (database.current) {
-        await database.current.clear();
-        setToastMessage("세이브 파일이 삭제되었습니다. 다시 실행하면 적용됩니다.");
-      }
+      const res = await source.resetSaves();
+      setToastMessage(res.message);
     } catch (err) {
       console.error("Reset error:", err);
-      setToastMessage("세이브 초기화에 실패했습니다.");
+      setToastMessage(
+        err instanceof Error ? err.message : "세이브 초기화에 실패했습니다.",
+      );
     }
-  }, [game.id, isBrowserDir, isLocalDir]);
+  }, [source]);
 
   const downloadSaveFile = useCallback(async () => {
     if (dosFsRef.current) {
@@ -861,8 +762,8 @@ export function Game({ game, onExit }: GameProps) {
       }
     }
 
-    if (database.current) {
-      const data = await database.current.load(saveFile);
+    if (source.readSavedFile) {
+      const data = await source.readSavedFile(saveFile);
       if (data) {
         const url = URL.createObjectURL(
           new Blob([data as unknown as BlobPart], {
@@ -875,7 +776,7 @@ export function Game({ game, onExit }: GameProps) {
     }
 
     setToastMessage(`세이브 파일(${saveFile})을 찾을 수 없습니다.`);
-  }, [saveFile]);
+  }, [saveFile, source]);
 
   const uploadSaveFile = useCallback(async () => {
     if (
@@ -898,21 +799,15 @@ export function Game({ game, onExit }: GameProps) {
         writeDosFsFileCaseInsensitive(dosFsRef.current, targetName, bytes);
       }
 
-      if (isLocalDir) {
-        await uploadLocalGameFile(game.id, targetName, bytes);
-        setToastMessage(`로컬 폴더(${targetName})에 세이브가 복원되었습니다.`);
-      } else if (isBrowserDir && getBrowserGameDirHandle(game.id)) {
-        await writeBrowserDirFile(game.id, targetName, bytes);
-        setToastMessage(`로컬 폴더(${targetName})에 세이브가 복원되었습니다.`);
-      } else if (database.current) {
-        await database.current.save(targetName, bytes);
-        setToastMessage("브라우저에 세이브 파일이 복원되었습니다.");
-      }
+      const res = await source.saveFile(targetName, bytes);
+      setToastMessage(
+        `${source.storageLabel}(${res.relPath})에 세이브가 복원되었습니다.`,
+      );
     } catch (err) {
       console.error("Upload save error:", err);
       setToastMessage("세이브 파일 복원에 실패했습니다.");
     }
-  }, [game.id, game.saveFile, isBrowserDir, isLocalDir, saveFile]);
+  }, [game.saveFile, saveFile, source]);
 
   const captureCoverImage = useCallback(async () => {
     if (!canvas.current) return;
@@ -920,12 +815,11 @@ export function Game({ game, onExit }: GameProps) {
       const dataUrl = canvas.current.toDataURL("image/png");
       const res = await fetch(dataUrl);
       const bytes = new Uint8Array(await res.arrayBuffer());
-      if (isLocalDir) {
-        await uploadLocalGameFile(game.id, "cover.png", bytes);
-        setToastMessage("현재 화면이 런처 대표 썸네일(cover.png)로 저장되었습니다!");
-      } else if (isBrowserDir && getBrowserGameDirHandle(game.id)) {
-        await writeBrowserDirFile(game.id, "cover.png", bytes);
-        setToastMessage("현재 화면이 로컬 폴더 썸네일(cover.png)로 저장되었습니다!");
+      if (source.canSaveCoverDirectly) {
+        await source.saveFile("cover.png", bytes);
+        setToastMessage(
+          `현재 화면이 ${source.storageLabel} 썸네일(cover.png)로 저장되었습니다!`,
+        );
       } else {
         saveAs(new Blob([bytes], { type: "image/png" }), `${game.id}-cover.png`);
         setToastMessage("현재 화면 스크린샷이 다운로드되었습니다.");
@@ -935,7 +829,7 @@ export function Game({ game, onExit }: GameProps) {
       console.error("Screenshot error:", err);
       setToastMessage("화면 캡처 중 오류가 발생했습니다.");
     }
-  }, [game.id, isBrowserDir, isLocalDir]);
+  }, [game.id, source]);
 
   const togglePointerLock = useCallback(() => {
     if (isNativeAutolock) {
@@ -1263,6 +1157,26 @@ export function Game({ game, onExit }: GameProps) {
         >
           <canvas ref={canvas} />
         </div>
+
+        {mountProgress && (
+          <div class="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-gray-950/75 backdrop-blur-sm">
+            <div class="px-4 py-3 rounded-xl bg-gray-900 border border-amber-500/40 text-xs text-amber-200 font-mono shadow-xl text-center space-y-1">
+              <div>
+                {mountProgress.message ||
+                  (mountProgress.phase === "downloading"
+                    ? "게임 파일을 다운로드하는 중..."
+                    : mountProgress.phase === "restoring-saves"
+                      ? "세이브 데이터를 복원하는 중..."
+                      : "DOS 디스크에 파일을 준비하는 중...")}
+              </div>
+              {mountProgress.total ? (
+                <div class="text-[11px] text-amber-400">
+                  {mountProgress.loaded ?? 0} / {mountProgress.total}
+                </div>
+              ) : null}
+            </div>
+          </div>
+        )}
 
         {autoLockMouse && !isPointerLocked && (
           <div class="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-full bg-gray-950/85 border border-amber-500/40 text-[11px] text-amber-200 shadow-lg backdrop-blur-sm whitespace-nowrap">

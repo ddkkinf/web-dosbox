@@ -11,6 +11,16 @@ interface BundleHeader {
   files: BundleFileEntry[];
 }
 
+export interface DosFsFileEntry {
+  relPath: string;
+  bytes: Uint8Array;
+}
+
+export interface WatchDosFsOptions {
+  debounceMs?: number;
+  pollIntervalMs?: number;
+}
+
 const SYSTEM_DIRS = new Set(["dev", "proc", "home", "tmp"]);
 const SYSTEM_FILES = new Set(["state.fs"]);
 
@@ -24,18 +34,65 @@ function fnv1aHash(bytes: Uint8Array): number {
 }
 
 /**
- * Downloads the packed local game directory bundle and populates js-dos MEMFS at "/".
+ * Ensures all parent directories exist inside Emscripten MEMFS.
  */
-export async function extractLocalBundleToDosFs(
-  dosFs: any,
-  bundleUrl: string,
-): Promise<void> {
-  const res = await fetch(bundleUrl, { cache: "no-store" });
-  if (!res.ok) {
-    throw new Error(`게임 파일 번들 로드 실패 (HTTP ${res.status})`);
+export function ensureDosFsDir(rawFs: any, dirPath: string): void {
+  const parts = dirPath.split("/").filter(Boolean);
+  let cur = "";
+  for (const part of parts) {
+    cur += "/" + part;
+    try {
+      rawFs.mkdir(cur);
+    } catch {
+      // Directory already exists
+    }
   }
+}
 
-  const buffer = await res.arrayBuffer();
+/**
+ * Writes a single file into DOSBox MEMFS at "/<relPath>", creating intermediate directories as needed.
+ */
+export function writeFileToDosFs(
+  dosFs: any,
+  relPath: string,
+  bytes: Uint8Array,
+): void {
+  const rawFs = dosFs?.fs;
+  if (!rawFs) {
+    throw new Error("DOSBox 파일시스템이 초기화되지 않았습니다.");
+  }
+  const cleanRel = relPath.replace(/^\/+/, "");
+  const fullPath = "/" + cleanRel;
+  const lastSlash = fullPath.lastIndexOf("/");
+  if (lastSlash > 0) {
+    ensureDosFsDir(rawFs, fullPath.slice(0, lastSlash));
+  }
+  if (rawFs.analyzePath(fullPath).exists) {
+    rawFs.unlink(fullPath);
+  }
+  rawFs.writeFile(fullPath, bytes);
+}
+
+/**
+ * Populates js-dos MEMFS at "/" from a list of relative file entries.
+ */
+export function writeFilesToDosFs(
+  dosFs: any,
+  files: Iterable<DosFsFileEntry>,
+): void {
+  for (const file of files) {
+    writeFileToDosFs(dosFs, file.relPath, file.bytes);
+  }
+  dosFs.chdir?.("/");
+}
+
+/**
+ * Unpacks the custom binary directory bundle format into js-dos MEMFS at "/".
+ */
+export function extractPackedBundleToDosFs(
+  dosFs: any,
+  buffer: ArrayBuffer,
+): void {
   if (buffer.byteLength < 4) {
     throw new Error("유효하지 않은 게임 번들 데이터입니다.");
   }
@@ -81,7 +138,9 @@ function listEmscriptenGameFiles(emFs: any): string[] {
 
     for (const name of names) {
       if (name === "." || name === ".." || name.startsWith(".")) continue;
-      if (!relPrefix && (SYSTEM_DIRS.has(name) || SYSTEM_FILES.has(name))) continue;
+      if (!relPrefix && (SYSTEM_DIRS.has(name) || SYSTEM_FILES.has(name))) {
+        continue;
+      }
 
       const fullPath = dirPath === "/" ? `/${name}` : `${dirPath}/${name}`;
       const relPath = relPrefix ? `${relPrefix}/${name}` : name;
@@ -104,15 +163,17 @@ function listEmscriptenGameFiles(emFs: any): string[] {
 }
 
 /**
- * Watches all files in DOSBox's virtual C:\ drive ("/") and reports newly created or modified files
- * so they can be written directly back to `${HOME}/games/<gameId>/`.
+ * Watches all files in DOSBox's virtual C:\ drive ("/") and reports newly created or modified files.
  */
 export function watchDosFsDirectoryChanges(
   dosFs: any,
-  onChangedFiles: (changed: Array<{ relPath: string; bytes: Uint8Array }>) => void,
+  onChangedFiles: (changed: DosFsFileEntry[]) => void,
+  options?: WatchDosFsOptions,
 ): () => void {
   const emFs = dosFs.fs;
   const snapshots = new Map<string, FileSnapshot>();
+  const debounceMs = options?.debounceMs ?? 450;
+  const pollIntervalMs = options?.pollIntervalMs ?? 500;
 
   // Record baseline before DOSBox starts modifying anything
   for (const relPath of listEmscriptenGameFiles(emFs)) {
@@ -134,7 +195,7 @@ export function watchDosFsDirectoryChanges(
 
   const flushChanges = debounce(() => {
     if (pendingPaths.size === 0) return;
-    const toSync: Array<{ relPath: string; bytes: Uint8Array }> = [];
+    const toSync: DosFsFileEntry[] = [];
 
     for (const relPath of pendingPaths) {
       try {
@@ -165,7 +226,7 @@ export function watchDosFsDirectoryChanges(
     if (toSync.length > 0) {
       onChangedFiles(toSync);
     }
-  }, 450);
+  }, debounceMs);
 
   const intervalId = window.setInterval(() => {
     const currentFiles = listEmscriptenGameFiles(emFs);
@@ -187,7 +248,7 @@ export function watchDosFsDirectoryChanges(
     if (pendingPaths.size > 0) {
       flushChanges();
     }
-  }, 500);
+  }, pollIntervalMs);
 
   return () => {
     window.clearInterval(intervalId);
@@ -200,7 +261,7 @@ export function watchDosFsDirectoryChanges(
 export function readDosFsFileCaseInsensitive(
   dosFs: any,
   relTarget: string,
-): { relPath: string; bytes: Uint8Array } | null {
+): DosFsFileEntry | null {
   const emFs = dosFs.fs;
   const normalized = relTarget.replace(/^\/+/, "");
   const exactFull = "/" + normalized;

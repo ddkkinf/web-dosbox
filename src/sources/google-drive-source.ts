@@ -1,0 +1,775 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import { writeFileToDosFs } from "../dos/dos-fs";
+import {
+  COVER_CANDIDATES,
+  OrderedGameConfig,
+  buildGameConfigFromRelPaths,
+  isExecutable,
+  isMetadataOrCoverFile,
+  sortAndCleanOrderedGames,
+} from "./game-metadata";
+import {
+  DRIVE_FOLDER_MIME,
+  DriveFileMeta,
+  DriveTreeEntry,
+  copyDriveFile,
+  downloadDriveFileBytes,
+  ensureDriveFolderPath,
+  findDriveFolderByName,
+  findOrCreateDriveFolder,
+  listDriveChildren,
+  listDriveFolderTreeRecursive,
+  updateDriveFileBytes,
+  uploadNewDriveFile,
+} from "./google-drive/api";
+import {
+  GoogleAuthSession,
+  GoogleUserProfile,
+  getGoogleAuthSession,
+  getGoogleUserProfile,
+  signInWithGoogle,
+  signOutGoogle,
+} from "./google-drive/auth";
+import {
+  clearAllDriveCache,
+  deleteCachedDriveGame,
+  getCachedDriveFile,
+  getCachedDriveGameFiles,
+  putCachedDriveFile,
+} from "./google-drive/cache";
+import {
+  GameCatalogResult,
+  GameConfig,
+  GameRuntimeSource,
+  GameSourceProvider,
+  MountProgress,
+} from "./types";
+
+export const GOOGLE_DRIVE_ROOT_FOLDER_NAME = "Web-DOSBox";
+
+export interface CachedGoogleDriveSession {
+  rootFolderId: string;
+  rootFolderName: string;
+  displayDir: string;
+  user: GoogleUserProfile | null;
+  games: GameConfig[];
+}
+
+export interface DriveUploadProgress {
+  uploaded: number;
+  skipped: number;
+  total: number;
+  currentFile: string;
+}
+
+let cachedDriveSession: CachedGoogleDriveSession | null = null;
+const gameFolderIdMap = new Map<string, string>();
+
+export function getCachedGoogleDriveSession(): CachedGoogleDriveSession | null {
+  return cachedDriveSession;
+}
+
+export function clearCachedGoogleDriveSession(): void {
+  cachedDriveSession = null;
+  gameFolderIdMap.clear();
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIdx = 0;
+  const workerCount = Math.min(limit, items.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const current = nextIdx;
+        nextIdx += 1;
+        await worker(items[current], current);
+      }
+    }),
+  );
+}
+
+function guessMimeType(fileName: string): string {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".json")) return "application/json";
+  if (lower.endsWith(".txt") || lower.endsWith(".bat")) return "text/plain";
+  return "application/octet-stream";
+}
+
+function isCacheFresh(
+  cached: { fileId: string; md5Checksum?: string; modifiedTime?: string } | undefined,
+  remote: DriveFileMeta,
+): boolean {
+  if (!cached) return false;
+  if (cached.fileId !== remote.id) return false;
+  if (remote.md5Checksum && cached.md5Checksum) {
+    return cached.md5Checksum === remote.md5Checksum;
+  }
+  if (remote.modifiedTime && cached.modifiedTime) {
+    return cached.modifiedTime === remote.modifiedTime;
+  }
+  return false;
+}
+
+async function fetchMetaOrCoverBytesCached(
+  gameId: string,
+  relPath: string,
+  file: DriveFileMeta,
+): Promise<Uint8Array> {
+  const cached = await getCachedDriveFile(gameId, relPath);
+  if (isCacheFresh(cached ?? undefined, file) && cached) {
+    return cached.bytes;
+  }
+  const bytes = await downloadDriveFileBytes(file.id);
+  await putCachedDriveFile({
+    gameId,
+    relPath,
+    fileId: file.id,
+    md5Checksum: file.md5Checksum,
+    modifiedTime: file.modifiedTime,
+    size: bytes.byteLength,
+    bytes,
+  });
+  return bytes;
+}
+
+async function driveFolderHasDirectGameFiles(
+  children: DriveFileMeta[],
+): Promise<boolean> {
+  return children.some((child) => {
+    if (child.mimeType === DRIVE_FOLDER_MIME) return false;
+    if (child.name.startsWith(".")) return false;
+    return (
+      child.name.toLowerCase() === "game.json" || isExecutable(child.name)
+    );
+  });
+}
+
+async function buildGameConfigFromDriveFolder(
+  id: string,
+  folder: DriveFileMeta,
+  parentPath: string,
+  folderGroup?: string,
+  leafFolderName?: string,
+): Promise<OrderedGameConfig | null> {
+  const allEntries = await listDriveFolderTreeRecursive(folder.id);
+  if (allEntries.length === 0) return null;
+
+  let customMeta: Record<string, any> = {};
+  const metaEntry = allEntries.find(
+    (e) => e.relPath.toLowerCase() === "game.json",
+  );
+  if (metaEntry) {
+    try {
+      const bytes = await fetchMetaOrCoverBytesCached(
+        id,
+        metaEntry.relPath,
+        metaEntry.file,
+      );
+      customMeta = JSON.parse(new TextDecoder("utf-8").decode(bytes));
+    } catch {
+      // Ignore malformed game.json
+    }
+  }
+
+  let coverImage: string | undefined;
+  for (const candidate of COVER_CANDIDATES) {
+    const found = allEntries.find(
+      (e) => e.relPath.toLowerCase() === candidate,
+    );
+    if (found) {
+      try {
+        const bytes = await fetchMetaOrCoverBytesCached(
+          id,
+          found.relPath,
+          found.file,
+        );
+        const blob = new Blob([bytes as unknown as BlobPart], {
+          type: guessMimeType(found.relPath),
+        });
+        coverImage = URL.createObjectURL(blob);
+        break;
+      } catch {
+        // Ignore unreadable cover
+      }
+    }
+  }
+
+  const totalSize = allEntries.reduce(
+    (acc, item) => acc + (Number(item.file.size) || 0),
+    0,
+  );
+  const leafName = leafFolderName || folder.name;
+
+  const config = buildGameConfigFromRelPaths({
+    id,
+    leafName,
+    allRelPaths: allEntries.map((e) => e.relPath),
+    customMeta,
+    coverImage,
+    gameFile: `gdrive://${folder.id}`,
+    sourceType: "google-drive",
+    defaultBadge: "Google Drive",
+    defaultDescription: `Google Drive (${parentPath}/${leafName})에서 동기화되는 DOS 게임`,
+    localPath: `Google Drive/${parentPath}/${leafName}`,
+    folderGroup,
+    totalSize,
+  });
+
+  if (config) {
+    gameFolderIdMap.set(id, folder.id);
+  }
+  return config;
+}
+
+export async function connectGoogleDriveAccount(options?: {
+  prompt?: "" | "consent" | "select_account";
+}): Promise<GoogleAuthSession> {
+  return signInWithGoogle(options);
+}
+
+export async function disconnectGoogleDriveAccount(): Promise<void> {
+  clearCachedGoogleDriveSession();
+  await signOutGoogle();
+}
+
+export async function scanGoogleDriveGames(): Promise<CachedGoogleDriveSession> {
+  const rootFolder = await findOrCreateDriveFolder(
+    GOOGLE_DRIVE_ROOT_FOLDER_NAME,
+    "root",
+  );
+  gameFolderIdMap.clear();
+
+  const topChildren = await listDriveChildren(rootFolder.id);
+  const topFolders = topChildren.filter(
+    (c) => c.mimeType === DRIVE_FOLDER_MIME && !c.name.startsWith("."),
+  );
+
+  const games: OrderedGameConfig[] = [];
+
+  for (const folder of topFolders) {
+    const children = await listDriveChildren(folder.id);
+    if (await driveFolderHasDirectGameFiles(children)) {
+      const config = await buildGameConfigFromDriveFolder(
+        `gdrive:${folder.name}`,
+        folder,
+        GOOGLE_DRIVE_ROOT_FOLDER_NAME,
+        undefined,
+        folder.name,
+      );
+      if (config) games.push(config);
+    } else {
+      const subFolders = children.filter(
+        (c) => c.mimeType === DRIVE_FOLDER_MIME && !c.name.startsWith("."),
+      );
+      const groupItems: OrderedGameConfig[] = [];
+      for (const sub of subFolders) {
+        const subConfig = await buildGameConfigFromDriveFolder(
+          `gdrive:${folder.name}/${sub.name}`,
+          sub,
+          `${GOOGLE_DRIVE_ROOT_FOLDER_NAME}/${folder.name}`,
+          folder.name,
+          sub.name,
+        );
+        if (subConfig) groupItems.push(subConfig);
+      }
+
+      if (groupItems.length > 0) {
+        games.push(...groupItems);
+      } else {
+        const fallback = await buildGameConfigFromDriveFolder(
+          `gdrive:${folder.name}`,
+          folder,
+          GOOGLE_DRIVE_ROOT_FOLDER_NAME,
+          undefined,
+          folder.name,
+        );
+        if (fallback) games.push(fallback);
+      }
+    }
+  }
+
+  const cleanGames = sortAndCleanOrderedGames(games);
+  const session: CachedGoogleDriveSession = {
+    rootFolderId: rootFolder.id,
+    rootFolderName: rootFolder.name,
+    displayDir: `Google Drive/${rootFolder.name}`,
+    user: getGoogleUserProfile(),
+    games: cleanGames,
+  };
+  cachedDriveSession = session;
+  return session;
+}
+
+export interface LocalFileToUpload {
+  relPath: string;
+  readBytes: () => Promise<Uint8Array>;
+  size: number;
+}
+
+async function collectDirHandleFilesForUpload(
+  dirHandle: any,
+  prefix = "",
+): Promise<LocalFileToUpload[]> {
+  const results: LocalFileToUpload[] = [];
+  for await (const [name, entry] of dirHandle.entries()) {
+    if (name.startsWith(".")) continue;
+    const relPath = prefix ? `${prefix}/${name}` : name;
+    if (entry.kind === "directory") {
+      const nested = await collectDirHandleFilesForUpload(entry, relPath);
+      results.push(...nested);
+    } else if (entry.kind === "file") {
+      const file: File = await entry.getFile();
+      results.push({
+        relPath,
+        size: file.size,
+        readBytes: async () => new Uint8Array(await file.arrayBuffer()),
+      });
+    }
+  }
+  return results;
+}
+
+/**
+ * Uploads a local game directory (picked via showDirectoryPicker) into the user's
+ * Google Drive `Web-DOSBox/<folderName>/` folder.
+ * Existing files with matching size in the same path are skipped to allow fast resume.
+ */
+export async function uploadDirectoryHandleToGoogleDrive(
+  dirHandle: any,
+  onProgress?: (progress: DriveUploadProgress) => void,
+): Promise<{ uploaded: number; skipped: number; total: number }> {
+  const files = await collectDirHandleFilesForUpload(dirHandle);
+  return uploadEntriesToGoogleDrive(dirHandle.name, files, onProgress);
+}
+
+/**
+ * Uploads a local game directory (picked via <input webkitdirectory>) into the user's
+ * Google Drive `Web-DOSBox/<folderName>/` folder.
+ */
+export async function uploadFileListToGoogleDrive(
+  fileList: FileList,
+  onProgress?: (progress: DriveUploadProgress) => void,
+): Promise<{ uploaded: number; skipped: number; total: number }> {
+  const rawFiles = Array.from(fileList);
+  if (rawFiles.length === 0) {
+    return { uploaded: 0, skipped: 0, total: 0 };
+  }
+  const firstRel = (rawFiles[0] as any).webkitRelativePath || rawFiles[0].name;
+  const rootName = firstRel.split("/")[0] || `game_${Date.now()}`;
+
+  const entries: LocalFileToUpload[] = [];
+  for (const file of rawFiles) {
+    const fullRel: string = (file as any).webkitRelativePath || file.name;
+    const parts = fullRel.split("/").filter(Boolean);
+    if (parts.some((p) => p.startsWith("."))) continue;
+    const relPath = parts.length > 1 ? parts.slice(1).join("/") : file.name;
+    if (!relPath) continue;
+    entries.push({
+      relPath,
+      size: file.size,
+      readBytes: async () => new Uint8Array(await file.arrayBuffer()),
+    });
+  }
+
+  return uploadEntriesToGoogleDrive(rootName, entries, onProgress);
+}
+
+async function uploadEntriesToGoogleDrive(
+  targetFolderName: string,
+  entries: LocalFileToUpload[],
+  onProgress?: (progress: DriveUploadProgress) => void,
+): Promise<{ uploaded: number; skipped: number; total: number }> {
+  if (entries.length === 0) {
+    throw new Error("업로드할 파일이 폴더 안에 없습니다.");
+  }
+
+  const rootFolder = await findOrCreateDriveFolder(
+    GOOGLE_DRIVE_ROOT_FOLDER_NAME,
+    "root",
+  );
+  const targetFolder = await findOrCreateDriveFolder(
+    targetFolderName,
+    rootFolder.id,
+  );
+
+  // Check existing files in the destination folder to allow fast resume / avoid duplicates
+  const existingTree = await listDriveFolderTreeRecursive(targetFolder.id);
+  const existingByUpperPath = new Map<string, DriveTreeEntry>();
+  for (const item of existingTree) {
+    existingByUpperPath.set(item.relPath.toUpperCase(), item);
+  }
+
+  // Pre-create all unique subdirectories sequentially so concurrent uploads don't create duplicate folders
+  const folderCache = new Map<string, string>();
+  const uniqueDirPaths = new Set<string>();
+  for (const entry of entries) {
+    const parts = entry.relPath.split("/").filter(Boolean);
+    parts.pop();
+    if (parts.length > 0) {
+      uniqueDirPaths.add(parts.join("/"));
+    }
+  }
+  const sortedDirPaths = Array.from(uniqueDirPaths).sort(
+    (a, b) => a.split("/").length - b.split("/").length,
+  );
+  for (const dirPath of sortedDirPaths) {
+    await ensureDriveFolderPath(
+      targetFolder.id,
+      dirPath.split("/"),
+      folderCache,
+    );
+  }
+
+  let uploaded = 0;
+  let skipped = 0;
+  const total = entries.length;
+
+  await runWithConcurrency(entries, 4, async (entry) => {
+    const existing = existingByUpperPath.get(entry.relPath.toUpperCase());
+    if (existing && Number(existing.file.size) === entry.size) {
+      skipped += 1;
+      onProgress?.({
+        uploaded,
+        skipped,
+        total,
+        currentFile: `${entry.relPath} (이미 있음)`,
+      });
+      return;
+    }
+
+    const bytes = await entry.readBytes();
+    const mime = guessMimeType(entry.relPath);
+
+    if (existing) {
+      await updateDriveFileBytes(existing.file.id, bytes, mime);
+    } else {
+      const parts = entry.relPath.split("/").filter(Boolean);
+      const fileName = parts.pop()!;
+      const parentId =
+        parts.length > 0
+          ? await ensureDriveFolderPath(targetFolder.id, parts, folderCache)
+          : targetFolder.id;
+      await uploadNewDriveFile(parentId, fileName, bytes, mime);
+    }
+
+    uploaded += 1;
+    onProgress?.({
+      uploaded,
+      skipped,
+      total,
+      currentFile: entry.relPath,
+    });
+  });
+
+  return { uploaded, skipped, total };
+}
+
+function resolveDriveFolderId(game: GameConfig): string {
+  const mapped = gameFolderIdMap.get(game.id);
+  if (mapped) return mapped;
+  if (game.gameFile.startsWith("gdrive://")) {
+    return game.gameFile.slice("gdrive://".length);
+  }
+  throw new Error("Google Drive 게임 폴더 ID를 찾을 수 없습니다.");
+}
+
+/**
+ * Runtime source for a Google Drive game:
+ * 1. Pulls only missing/changed files from the user's Google Drive into local IndexedDB cache.
+ * 2. Mounts all files from the local cache into DOSBox MEMFS ("/").
+ * 3. On save/file modification: writes immediately to local IndexedDB cache, then pushes
+ *    the changed file back to the user's Google Drive (with automatic .initial-backup).
+ */
+export function createGoogleDriveRuntimeSource(
+  game: GameConfig,
+): GameRuntimeSource {
+  const folderId = resolveDriveFolderId(game);
+  const remoteFilesByUpperPath = new Map<string, DriveTreeEntry>();
+  const subfolderIdCache = new Map<string, string>();
+  const backupFolderIdCache = new Map<string, string>();
+  let backupRootFolderId: string | null = null;
+
+  async function ensureInitialBackup(
+    existingEntry: DriveTreeEntry,
+    dirParts: string[],
+    actualName: string,
+  ): Promise<void> {
+    if (actualName.toLowerCase() === "cover.png") return;
+    try {
+      if (!backupRootFolderId) {
+        const backupRoot = await findOrCreateDriveFolder(
+          ".initial-backup",
+          folderId,
+        );
+        backupRootFolderId = backupRoot.id;
+      }
+      const backupParentId =
+        dirParts.length > 0
+          ? await ensureDriveFolderPath(
+              backupRootFolderId,
+              dirParts,
+              backupFolderIdCache,
+            )
+          : backupRootFolderId;
+
+      const existingBackups = await listDriveChildren(backupParentId);
+      const alreadyBackedUp = existingBackups.some(
+        (f) => f.name.toUpperCase() === actualName.toUpperCase(),
+      );
+      if (!alreadyBackedUp) {
+        await copyDriveFile(existingEntry.file.id, backupParentId, actualName);
+      }
+    } catch (err) {
+      console.warn("Google Drive initial backup warning:", err);
+    }
+  }
+
+  return {
+    storageLabel: "Google Drive",
+    syncDebounceMs: 1500,
+    canSaveCoverDirectly: true,
+
+    async mountToDosFs(
+      dosFs: any,
+      onProgress?: (progress: MountProgress) => void,
+    ) {
+      onProgress?.({
+        phase: "downloading",
+        message: "Google Drive 변경 사항을 확인하는 중...",
+      });
+
+      const [remoteTree, localCache] = await Promise.all([
+        listDriveFolderTreeRecursive(folderId),
+        getCachedDriveGameFiles(game.id),
+      ]);
+
+      remoteFilesByUpperPath.clear();
+      for (const item of remoteTree) {
+        remoteFilesByUpperPath.set(item.relPath.toUpperCase(), item);
+      }
+
+      const gameEntries = remoteTree.filter(
+        (e) => !isMetadataOrCoverFile(e.relPath),
+      );
+      const toDownload: DriveTreeEntry[] = [];
+      const readyFiles = new Map<string, Uint8Array>();
+
+      for (const item of gameEntries) {
+        const cached = localCache.get(item.relPath);
+        if (isCacheFresh(cached, item.file) && cached) {
+          readyFiles.set(item.relPath, cached.bytes);
+        } else {
+          toDownload.push(item);
+        }
+      }
+
+      if (toDownload.length > 0) {
+        let downloaded = 0;
+        const total = toDownload.length;
+        onProgress?.({
+          phase: "downloading",
+          loaded: 0,
+          total,
+          message: `Google Drive에서 파일 내려받는 중... (${total}개)`,
+        });
+
+        await runWithConcurrency(toDownload, 6, async (item) => {
+          const bytes = await downloadDriveFileBytes(item.file.id);
+          readyFiles.set(item.relPath, bytes);
+          await putCachedDriveFile({
+            gameId: game.id,
+            relPath: item.relPath,
+            fileId: item.file.id,
+            md5Checksum: item.file.md5Checksum,
+            modifiedTime: item.file.modifiedTime,
+            size: bytes.byteLength,
+            bytes,
+          });
+          downloaded += 1;
+          onProgress?.({
+            phase: "downloading",
+            loaded: downloaded,
+            total,
+            message: `Google Drive → 로컬 캐시 다운로드 중... (${item.relPath})`,
+          });
+        });
+      }
+
+      onProgress?.({
+        phase: "extracting",
+        loaded: 0,
+        total: gameEntries.length,
+        message:
+          toDownload.length === 0
+            ? "로컬 캐시에서 DOS 디스크로 불러오는 중..."
+            : "DOS 가상 디스크에 배치하는 중...",
+      });
+
+      let mounted = 0;
+      for (const item of gameEntries) {
+        const bytes = readyFiles.get(item.relPath);
+        if (!bytes) continue;
+        writeFileToDosFs(dosFs, item.relPath, bytes);
+        mounted += 1;
+        if (mounted === gameEntries.length || mounted % 20 === 0) {
+          onProgress?.({
+            phase: "extracting",
+            loaded: mounted,
+            total: gameEntries.length,
+          });
+        }
+      }
+      dosFs.chdir?.("/");
+    },
+
+    async saveFile(relPath: string, bytes: Uint8Array) {
+      const cleanRel = relPath.replace(/^\/+/, "");
+      const existing = remoteFilesByUpperPath.get(cleanRel.toUpperCase());
+      const finalRelPath = existing?.relPath || cleanRel;
+
+      // 1. Save immediately into local IndexedDB cache so progress is never lost
+      await putCachedDriveFile({
+        gameId: game.id,
+        relPath: finalRelPath,
+        fileId: existing?.file.id || "",
+        md5Checksum: undefined,
+        modifiedTime: new Date().toISOString(),
+        size: bytes.byteLength,
+        bytes,
+      });
+
+      // 2. Push changed file back to the user's Google Drive
+      const parts = finalRelPath.split("/").filter(Boolean);
+      const fileName = parts.pop()!;
+      const mime = guessMimeType(fileName);
+      let updatedMeta: DriveFileMeta;
+
+      if (existing) {
+        await ensureInitialBackup(existing, parts, fileName);
+        updatedMeta = await updateDriveFileBytes(existing.file.id, bytes, mime);
+      } else {
+        const parentId =
+          parts.length > 0
+            ? await ensureDriveFolderPath(folderId, parts, subfolderIdCache)
+            : folderId;
+        updatedMeta = await uploadNewDriveFile(parentId, fileName, bytes, mime);
+      }
+
+      // 3. Refresh in-memory map & local cache with authoritative Drive checksum/id
+      remoteFilesByUpperPath.set(finalRelPath.toUpperCase(), {
+        relPath: finalRelPath,
+        file: updatedMeta,
+      });
+
+      await putCachedDriveFile({
+        gameId: game.id,
+        relPath: finalRelPath,
+        fileId: updatedMeta.id,
+        md5Checksum: updatedMeta.md5Checksum,
+        modifiedTime: updatedMeta.modifiedTime,
+        size: bytes.byteLength,
+        bytes,
+      });
+
+      return { relPath: finalRelPath };
+    },
+
+    async readSavedFile(relPath: string): Promise<Uint8Array | null> {
+      const cleanRel = relPath.replace(/^\/+/, "");
+      const exact = await getCachedDriveFile(game.id, cleanRel);
+      if (exact) return exact.bytes;
+
+      const allCached = await getCachedDriveGameFiles(game.id);
+      const upper = cleanRel.toUpperCase();
+      for (const [key, item] of allCached.entries()) {
+        if (key.toUpperCase() === upper) {
+          return item.bytes;
+        }
+      }
+      return null;
+    },
+
+    async resetSaves(): Promise<{ message: string }> {
+      const backupRoot = await findDriveFolderByName(
+        ".initial-backup",
+        folderId,
+      );
+      if (!backupRoot) {
+        throw new Error(
+          "Google Drive에 초기 세이브 백업(.initial-backup)이 아직 없습니다.",
+        );
+      }
+
+      const backupEntries = await listDriveFolderTreeRecursive(backupRoot.id, {
+        includeHidden: true,
+      });
+      if (backupEntries.length === 0) {
+        throw new Error("복원할 초기 백업 파일이 없습니다.");
+      }
+
+      const currentTree = await listDriveFolderTreeRecursive(folderId);
+      const currentByUpper = new Map<string, DriveTreeEntry>();
+      for (const item of currentTree) {
+        currentByUpper.set(item.relPath.toUpperCase(), item);
+      }
+
+      for (const backup of backupEntries) {
+        const backupBytes = await downloadDriveFileBytes(backup.file.id);
+        const existing = currentByUpper.get(backup.relPath.toUpperCase());
+        const mime = guessMimeType(backup.relPath);
+        if (existing) {
+          await updateDriveFileBytes(existing.file.id, backupBytes, mime);
+        } else {
+          const parts = backup.relPath.split("/").filter(Boolean);
+          const fileName = parts.pop()!;
+          const parentId =
+            parts.length > 0
+              ? await ensureDriveFolderPath(folderId, parts, subfolderIdCache)
+              : folderId;
+          await uploadNewDriveFile(parentId, fileName, backupBytes, mime);
+        }
+      }
+
+      await deleteCachedDriveGame(game.id);
+
+      return {
+        message:
+          "Google Drive 세이브가 초기 상태로 복원되었습니다. 런처에서 다시 실행하세요.",
+      };
+    },
+  };
+}
+
+export const googleDriveSourceProvider: GameSourceProvider = {
+  id: "google-drive",
+  label: "Google Drive",
+  sourceType: "google-drive",
+
+  async listGames(): Promise<GameCatalogResult> {
+    if (!getGoogleAuthSession()) {
+      await connectGoogleDriveAccount();
+    }
+    const scanned = await scanGoogleDriveGames();
+    return {
+      sourceType: "google-drive",
+      displayDir: scanned.displayDir,
+      games: scanned.games,
+    };
+  },
+
+  createRuntimeSource(game: GameConfig): GameRuntimeSource {
+    return createGoogleDriveRuntimeSource(game);
+  },
+};
+
+export { clearAllDriveCache, deleteCachedDriveGame };

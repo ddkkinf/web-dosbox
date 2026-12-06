@@ -4,11 +4,26 @@
 `js-dos (v6.22)` WebAssembly 에뮬레이터를 기반으로 동작하며, **게임 파일과 세이브 데이터는 레포지토리나 서버에 저장하지 않고 오직 사용자의 로컬 폴더에서만 직접 읽고 저장**합니다.
 
 ## ✨ 주요 기능
-- **GitHub Pages에서 로컬 폴더 직접 연결**: 별도 서버 실행 없이 웹 페이지 상단의 `로컬 게임 폴더 선택` 버튼으로 내 컴퓨터의 DOS 게임 폴더(예: `~/games/dos-box`)를 선택해 실행하고, 세이브 파일도 해당 로컬 폴더에 직접 기록(File System Access API 지원 브라우저)
+- **GitHub Pages에서 로컬 폴더 / Google Drive 선택 연결**:
+  - **로컬 폴더 모드**: 내 컴퓨터의 DOS 게임 폴더(예: `~/games/dos-box`)를 직접 선택해 실행 및 세이브 동기화
+  - **Google Drive 모드**: 각자 본인의 Google 계정으로 로그인해 본인 드라이브의 `Web-DOSBox/` 폴더에서 브라우저 로컬 캐시(IndexedDB)로 내려받아 실행하고, 변경된 세이브를 본인 Google Drive로 자동 업로드
 - **로컬 개발 서버 자동 마운트 (`~/games/dos-box`)**: `npm run dev` 실행 시 `${HOME}/games/dos-box` 디렉터리를 자동 스캔 및 실시간 세이브 동기화
 - **실행 파일 자동 탐색 및 패치/모드 묶어보기**: 폴더 내 `.BAT`, `.COM`, `.EXE` 실행 파일 자동 감지 및 대항해시대 2 등 패치/외전 버전 통합 카드 지원
 - **한글 IME 방어 & 통합 도스 키 매핑**: macOS 한/영 전환 상태에서도 모든 키 정상 입력, 8방향 텐키리스(`UIO/JKL/M,.`) `NUM` 토글, 저지연 오디오
 - **자동 런처 복귀**: 게임 내에서 정상 종료 시 도스 프롬프트에 머물지 않고 런처 화면으로 자동 복귀
+
+## ☁️ Google Drive 연동 설정 (OAuth Client ID)
+
+각 사용자가 **본인의 Google Drive**에 로그인할 수 있게 하려면 Google Cloud Console에서 웹 OAuth 2.0 Client ID를 1회 발급해야 합니다.
+
+1. [Google Cloud Console](https://console.cloud.google.com/)에서 프로젝트 생성 → **Google Drive API** 사용 설정
+2. **OAuth 동의 화면** 구성 (외부, 스코프: `https://www.googleapis.com/auth/drive.file`, `userinfo.email`, `userinfo.profile`)
+3. **사용자 인증 정보 → OAuth 클라이언트 ID 만들기 (웹 애플리케이션)**
+   - 승인된 JavaScript 원본에 실행 URL 추가 (예: `http://localhost:5173`, `https://ddkkinf.github.io`)
+4. 발급된 Client ID를 아래 중 한 곳에 설정:
+   - 로컬 개발: 프로젝트 루트 `.env.local`에 `VITE_GOOGLE_CLIENT_ID=<발급받은 ID>` 추가
+   - GitHub Pages 배포: 레포지토리 `Settings → Secrets and variables → Actions → Variables`에 `VITE_GOOGLE_CLIENT_ID` 등록
+   - 또는 웹 화면 `Google Drive → ⚙️ Client ID`에서 브라우저에 직접 입력해 바로 테스트 가능
 
 ## 🌐 GitHub Pages에서 바로 사용하기
 
