@@ -13,6 +13,7 @@ import {
   restoreOriginalMenuMouseBounds,
 } from "./fix-menu-bounds";
 import { applyFixMenuOutsideClickRestore } from "./fix-menu-restore";
+import { applyFixOplDetectTimeout } from "./fix-opl-detect";
 import { getHighRewardMouseYScale } from "./fix-vertical-scale";
 
 /**
@@ -26,6 +27,7 @@ export const HIGH_REWARD_FIX_FLAGS = {
   menuMouseBounds: false,
   menuCursorWarp: false,
   menuOutsideClickRestore: true,
+  oplDetectTimeout: true,
 };
 
 export function isHighRewardGame(game: GameConfig): boolean {
@@ -56,39 +58,55 @@ export function applyHighRewardFixes(dosFs: any, game: GameConfig): string[] {
     return [];
   }
 
-  const found = readDosFsFileCaseInsensitive(dosFs, "MAIN.EXE");
-  if (!found) {
-    return [];
-  }
-
-  const bytes = found.bytes;
   const applied: string[] = [];
 
-  if (HIGH_REWARD_FIX_FLAGS.menuMouseBounds) {
-    if (applyFixMenuMouseBounds(bytes)) {
-      applied.push("menuMouseBounds");
+  const found = readDosFsFileCaseInsensitive(dosFs, "MAIN.EXE");
+  if (found) {
+    const bytes = found.bytes;
+    let mainModified = false;
+
+    if (HIGH_REWARD_FIX_FLAGS.menuMouseBounds) {
+      if (applyFixMenuMouseBounds(bytes)) {
+        applied.push("menuMouseBounds");
+        mainModified = true;
+      }
+    } else if (restoreOriginalMenuMouseBounds(bytes)) {
+      applied.push("restoreMenuMouseBounds");
+      mainModified = true;
     }
-  } else if (restoreOriginalMenuMouseBounds(bytes)) {
-    applied.push("restoreMenuMouseBounds");
+
+    if (HIGH_REWARD_FIX_FLAGS.menuCursorWarp) {
+      if (applyFixMenuCursorWarp(bytes)) {
+        applied.push("menuCursorWarp");
+        mainModified = true;
+      }
+    } else if (restoreOriginalMenuCursorWarp(bytes)) {
+      applied.push("restoreMenuCursorWarp");
+      mainModified = true;
+    }
+
+    if (
+      HIGH_REWARD_FIX_FLAGS.menuOutsideClickRestore &&
+      applyFixMenuOutsideClickRestore(bytes)
+    ) {
+      applied.push("menuOutsideClickRestore");
+      mainModified = true;
+    }
+
+    if (mainModified) {
+      writeDosFsFileCaseInsensitive(dosFs, found.relPath, bytes);
+    }
   }
 
-  if (HIGH_REWARD_FIX_FLAGS.menuCursorWarp) {
-    if (applyFixMenuCursorWarp(bytes)) {
-      applied.push("menuCursorWarp");
+  if (HIGH_REWARD_FIX_FLAGS.oplDetectTimeout) {
+    const ctmidi = readDosFsFileCaseInsensitive(dosFs, "ATTK.MID");
+    if (ctmidi && applyFixOplDetectTimeout(ctmidi.bytes)) {
+      writeDosFsFileCaseInsensitive(dosFs, ctmidi.relPath, ctmidi.bytes);
+      applied.push("oplDetectTimeout");
     }
-  } else if (restoreOriginalMenuCursorWarp(bytes)) {
-    applied.push("restoreMenuCursorWarp");
-  }
-
-  if (
-    HIGH_REWARD_FIX_FLAGS.menuOutsideClickRestore &&
-    applyFixMenuOutsideClickRestore(bytes)
-  ) {
-    applied.push("menuOutsideClickRestore");
   }
 
   if (applied.length > 0) {
-    writeDosFsFileCaseInsensitive(dosFs, found.relPath, bytes);
     console.info("[HighReward] Applied runtime fixes:", applied.join(", "));
   }
 
