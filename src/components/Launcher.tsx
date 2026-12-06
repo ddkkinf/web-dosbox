@@ -20,6 +20,7 @@ import {
   getConfiguredGoogleClientId,
   getGoogleAuthSession,
   getGoogleUserProfile,
+  getSavedGoogleLoginHint,
   hasCustomGoogleClientId,
   hasFileSystemAccessApi,
   loadPersistedRootDirHandle,
@@ -34,7 +35,36 @@ import {
 
 type StorageMode = "local" | "google-drive";
 
-let lastActiveStorageMode: StorageMode = "local";
+const STORAGE_MODE_KEY = "web-dosbox-storage-mode";
+let lastActiveStorageMode: StorageMode | null = null;
+
+function resolveInitialStorageMode(): StorageMode {
+  if (lastActiveStorageMode) return lastActiveStorageMode;
+  if (typeof window !== "undefined") {
+    try {
+      const saved = window.localStorage.getItem(STORAGE_MODE_KEY);
+      if (saved === "local" || saved === "google-drive") {
+        lastActiveStorageMode = saved;
+        return saved;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  lastActiveStorageMode = "google-drive";
+  return "google-drive";
+}
+
+function persistStorageMode(mode: StorageMode): void {
+  lastActiveStorageMode = mode;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(STORAGE_MODE_KEY, mode);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
 
 export interface LauncherProps {
   onSelectGame: (session: LaunchGameSession) => void;
@@ -43,8 +73,7 @@ export interface LauncherProps {
 export function Launcher({ onSelectGame }: LauncherProps) {
   const initialLocalSession = getCachedBrowserSession();
   const initialDriveSession = getCachedGoogleDriveSession();
-  const initialMode: StorageMode =
-    lastActiveStorageMode === "google-drive" ? "google-drive" : "local";
+  const initialMode: StorageMode = resolveInitialStorageMode();
 
   const [storageMode, setStorageMode] = useState<StorageMode>(initialMode);
   const [games, setGames] = useState<GameConfig[]>(
@@ -220,12 +249,12 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     setIsLoading(true);
     try {
       const session = await connectGoogleDriveAccount({
-        prompt: "select_account",
+        prompt: getSavedGoogleLoginHint() ? "" : "select_account",
       });
       if (!mountedRef.current) return;
       setGoogleUser(session.user);
       setIsDriveConnected(true);
-      lastActiveStorageMode = "google-drive";
+      persistStorageMode("google-drive");
       setStorageMode("google-drive");
       const scanned = await scanGoogleDriveGames();
       if (!mountedRef.current) return;
@@ -262,7 +291,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
   const handleSwitchStorageMode = useCallback(
     async (nextMode: StorageMode) => {
       if (nextMode === storageMode) return;
-      lastActiveStorageMode = nextMode;
+      persistStorageMode(nextMode);
       setStorageMode(nextMode);
       setLoadError(null);
       setStatusMessage(null);
@@ -295,6 +324,39 @@ export function Launcher({ onSelectGame }: LauncherProps) {
         return;
       }
 
+      if (hasFileSystemAccessApi()) {
+        const persisted = await loadPersistedRootDirHandle();
+        if (persisted && mountedRef.current) {
+          try {
+            const rwPerm = await persisted.queryPermission?.({
+              mode: "readwrite",
+            });
+            const rPerm =
+              rwPerm === "granted"
+                ? "granted"
+                : await persisted.queryPermission?.({ mode: "read" });
+            if (rwPerm === "granted" || rPerm === "granted") {
+              await scanHandleAndApply(persisted);
+              return;
+            }
+            if (
+              rwPerm !== "denied" &&
+              typeof persisted.requestPermission === "function"
+            ) {
+              const requested = await persisted.requestPermission({
+                mode: "readwrite",
+              });
+              if (requested === "granted" && mountedRef.current) {
+                await scanHandleAndApply(persisted);
+                return;
+              }
+            }
+          } catch {
+            // Fall through to default local server / empty static host state
+          }
+        }
+      }
+
       setIsLoading(true);
       try {
         const data = await fetchLocalServerGames();
@@ -309,7 +371,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
         }
       }
     },
-    [loadGoogleDriveGames, storageMode],
+    [loadGoogleDriveGames, scanHandleAndApply, storageMode],
   );
 
   const handleUploadFolderToDrive = useCallback(async () => {
@@ -737,17 +799,6 @@ export function Launcher({ onSelectGame }: LauncherProps) {
               >
                 <button
                   type="button"
-                  onClick={() => handleSwitchStorageMode("local")}
-                  class={`px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors ${
-                    storageMode === "local"
-                      ? "bg-amber-500 text-gray-950 font-bold"
-                      : "text-gray-400 hover:text-gray-200"
-                  }`}
-                >
-                  📂 로컬 폴더
-                </button>
-                <button
-                  type="button"
                   onClick={() => handleSwitchStorageMode("google-drive")}
                   class={`px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors flex items-center gap-1 ${
                     storageMode === "google-drive"
@@ -759,6 +810,17 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                   {isDriveConnected && (
                     <span class="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                   )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchStorageMode("local")}
+                  class={`px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors ${
+                    storageMode === "local"
+                      ? "bg-amber-500 text-gray-950 font-bold"
+                      : "text-gray-400 hover:text-gray-200"
+                  }`}
+                >
+                  📂 로컬 폴더
                 </button>
               </div>
 

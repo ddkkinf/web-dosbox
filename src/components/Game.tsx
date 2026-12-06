@@ -924,6 +924,16 @@ export function Game({ game, source, onExit }: GameProps) {
             <span class="text-xs text-gray-400 font-mono px-2 hidden sm:inline landscape:hidden truncate max-w-[180px]">
               {game.title}
             </span>
+            <span
+              class={`text-[10px] font-mono px-1.5 py-0.5 rounded border hidden sm:inline landscape:hidden shrink-0 ${
+                game.sourceType === "google-drive"
+                  ? "bg-sky-950/60 text-sky-300 border-sky-700/50"
+                  : "bg-gray-900 text-amber-300/90 border-gray-700"
+              }`}
+              title={`세이브 저장 위치: ${source.storageLabel}`}
+            >
+              {game.sourceType === "google-drive" ? "☁️ Drive" : `📂 ${source.storageLabel}`}
+            </span>
           </div>
 
           <div class="flex flex-row items-center gap-1 landscape:flex-col">

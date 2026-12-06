@@ -15,6 +15,7 @@ export interface GoogleAuthSession {
 const GIS_SCRIPT_URL = "https://accounts.google.com/gsi/client";
 const CLIENT_ID_STORAGE_KEY = "web-dosbox-google-client-id";
 const AUTH_SESSION_STORAGE_KEY = "web-dosbox-google-auth-session";
+const LOGIN_HINT_STORAGE_KEY = "web-dosbox-google-login-hint";
 const DEFAULT_GOOGLE_CLIENT_ID =
   "270936574452-d6f286kfjpvtnk1dl8ab84c7jfi93e75.apps.googleusercontent.com";
 
@@ -187,6 +188,30 @@ async function fetchUserProfile(
   }
 }
 
+export function getSavedGoogleLoginHint(): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  try {
+    return (
+      window.localStorage.getItem(LOGIN_HINT_STORAGE_KEY)?.trim() || undefined
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+function saveGoogleLoginHint(email: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (email) {
+      window.localStorage.setItem(LOGIN_HINT_STORAGE_KEY, email);
+    } else {
+      window.localStorage.removeItem(LOGIN_HINT_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export async function signInWithGoogle(options?: {
   prompt?: "" | "consent" | "select_account";
 }): Promise<GoogleAuthSession> {
@@ -204,6 +229,8 @@ export async function signInWithGoogle(options?: {
     throw new Error("Google OAuth2 클라이언트를 초기화할 수 없습니다.");
   }
 
+  const loginHint = getSavedGoogleLoginHint();
+
   const tokenResp = await new Promise<{
     access_token: string;
     expires_in: number;
@@ -211,6 +238,7 @@ export async function signInWithGoogle(options?: {
     const tokenClient = googleOauth2.initTokenClient({
       client_id: clientId,
       scope: GOOGLE_DRIVE_SCOPES,
+      ...(loginHint ? { hint: loginHint } : {}),
       callback: (resp: any) => {
         if (resp?.error) {
           const desc = resp.error_description || resp.error;
@@ -242,7 +270,9 @@ export async function signInWithGoogle(options?: {
     });
 
     tokenClient.requestAccessToken({
-      prompt: options?.prompt ?? (currentSession ? "" : "select_account"),
+      prompt:
+        options?.prompt ??
+        (currentSession || loginHint ? "" : "select_account"),
     });
   });
 
@@ -250,6 +280,10 @@ export async function signInWithGoogle(options?: {
     (await fetchUserProfile(tokenResp.access_token)) ??
     currentSession?.user ??
     null;
+
+  if (user?.email) {
+    saveGoogleLoginHint(user.email);
+  }
 
   const session: GoogleAuthSession = {
     accessToken: tokenResp.access_token,
@@ -284,6 +318,7 @@ export function clearAccessToken(): void {
 export async function signOutGoogle(): Promise<void> {
   const token = currentSession?.accessToken;
   clearAccessToken();
+  saveGoogleLoginHint(null);
 
   if (token && (window as any).google?.accounts?.oauth2?.revoke) {
     await new Promise<void>((resolve) => {
