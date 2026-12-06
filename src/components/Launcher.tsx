@@ -1647,10 +1647,10 @@ export function Launcher({ onSelectGame }: LauncherProps) {
       {/* Google Drive OAuth Client ID Modal */}
       {showDriveConfigModal && (
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div class="w-full max-w-lg bg-gray-900 border border-gray-700 rounded-xl p-6 shadow-2xl space-y-4">
+          <div class="w-full max-w-xl max-h-[90vh] overflow-y-auto bg-gray-900 border border-gray-700 rounded-xl p-6 shadow-2xl space-y-4">
             <div class="flex items-center justify-between pb-3 border-b border-gray-800">
               <h3 class="text-base font-bold text-white flex items-center gap-2">
-                <span class="text-sky-400">☁️</span> Google Drive OAuth Client ID 설정
+                <span class="text-sky-400">☁️</span> Google Drive OAuth Client ID 발급 및 설정
               </h3>
               <button
                 type="button"
@@ -1663,37 +1663,122 @@ export function Launcher({ onSelectGame }: LauncherProps) {
 
             <div class="space-y-3 text-xs text-gray-300 leading-relaxed">
               <p>
-                각자 <strong>본인의 Google Drive</strong>에 로그인하려면 앱 식별용{" "}
-                <code class="text-sky-300 font-mono">OAuth 2.0 Client ID</code>가
-                필요합니다. (빌드 시{" "}
-                <code class="text-amber-300 font-mono">VITE_GOOGLE_CLIENT_ID</code>
-                를 설정해 두면 모든 사용자가 이 단계 없이 바로 로그인할 수 있습니다.)
+                Google 보안 정책상 외부 웹앱은 Google ID/비밀번호를 직접 입력받을 수 없으며,
+                <strong>Google 공식 로그인 팝업(OAuth 2.0)</strong>을 띄우기 위한 무료{" "}
+                <code class="text-sky-300 font-mono">Client ID</code>가 필요합니다.
+                Client ID는 앱 식별자일 뿐이며, 로그인 시{" "}
+                <strong>각자 본인의 Google Drive</strong>에만 연결됩니다.
               </p>
 
-              <div class="p-3 bg-gray-950 rounded border border-gray-800 space-y-1.5">
-                <div class="font-semibold text-sky-300">
-                  Google Cloud Console 설정 요약 (1회)
-                </div>
-                <div>1. Google Drive API 사용 설정</div>
-                <div>
-                  2. OAuth 동의 화면 구성 (외부, 스코프:{" "}
-                  <code class="text-amber-300 font-mono">drive.file</code>)
-                </div>
-                <div class="flex items-center justify-between gap-2 flex-wrap">
-                  <span>
-                    3. 웹 OAuth 클라이언트 생성 → 승인된 JavaScript 원본에 추가:
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(window.location.origin);
-                      setCopiedOrigin(true);
-                      setTimeout(() => setCopiedOrigin(false), 1800);
-                    }}
-                    class="px-2 py-0.5 rounded bg-gray-800 hover:bg-gray-700 text-sky-300 font-mono text-[11px]"
+              <div class="p-3.5 bg-gray-950 rounded-lg border border-gray-800 space-y-2.5">
+                <div class="font-semibold text-sky-300 flex items-center justify-between gap-2">
+                  <span>📋 Google Cloud Console 무료 발급 절차 (약 2분 · 카드 등록 불필요)</span>
+                  <a
+                    href="https://console.cloud.google.com/"
+                    target="_blank"
+                    rel="noreferrer"
+                    class="text-[11px] text-amber-300 hover:underline shrink-0"
                   >
-                    {window.location.origin} {copiedOrigin ? "✓ 복사됨" : "📋"}
-                  </button>
+                    콘솔 열기 ↗
+                  </a>
+                </div>
+
+                <div class="space-y-2 text-[11px] text-gray-300">
+                  <div class="p-2 rounded bg-gray-900/70 border border-gray-800/80 space-y-0.5">
+                    <div class="font-semibold text-gray-100">
+                      1단계. 프로젝트 생성 & Google Drive API 활성화
+                    </div>
+                    <div class="text-gray-400">
+                      Google Cloud Console에서 새 프로젝트를 만든 뒤,{" "}
+                      <a
+                        href="https://console.cloud.google.com/apis/library/drive.googleapis.com"
+                        target="_blank"
+                        rel="noreferrer"
+                        class="text-sky-300 underline"
+                      >
+                        Google Drive API 페이지 ↗
+                      </a>
+                      에서 <strong>[사용]</strong> 버튼을 누릅니다.
+                    </div>
+                  </div>
+
+                  <div class="p-2 rounded bg-gray-900/70 border border-gray-800/80 space-y-0.5">
+                    <div class="font-semibold text-gray-100">
+                      2단계. OAuth 동의 화면 구성 (Google Auth Platform)
+                    </div>
+                    <div class="text-gray-400">
+                      <a
+                        href="https://console.cloud.google.com/auth/overview"
+                        target="_blank"
+                        rel="noreferrer"
+                        class="text-sky-300 underline"
+                      >
+                        Google Auth Platform ↗
+                      </a>
+                      에서 <strong>[시작하기]</strong> → 앱 이름 입력(예: Web DOSBox),
+                      대상은 <strong>외부(External)</strong>로 생성합니다.
+                      <br />• <strong>대상(Audience)</strong> 메뉴에서 본인 Gmail을{" "}
+                      <strong>테스트 사용자</strong>에 추가(즉시 사용 가능)하거나,
+                      누구나 쓰게 하려면 <strong>[앱 게시]</strong>를 누릅니다.
+                      <br />• <strong>데이터 액세스</strong> 범위는 비민감 스코프(
+                      <code class="text-amber-300 font-mono">drive.file</code>)만 사용하므로
+                      유료 보안 감사가 필요 없습니다.
+                    </div>
+                  </div>
+
+                  <div class="p-2 rounded bg-gray-900/70 border border-gray-800/80 space-y-1">
+                    <div class="font-semibold text-gray-100">
+                      3단계. 웹 OAuth 클라이언트 ID 만들기
+                    </div>
+                    <div class="text-gray-400">
+                      <a
+                        href="https://console.cloud.google.com/auth/clients/create"
+                        target="_blank"
+                        rel="noreferrer"
+                        class="text-sky-300 underline"
+                      >
+                        클라이언트 생성 페이지 ↗
+                      </a>
+                      에서 유형을 <strong>웹 애플리케이션</strong>으로 선택하고,{" "}
+                      <strong>승인된 JavaScript 원본</strong>에 아래 주소를 추가합니다
+                      (리디렉션 URI는 비워 두어도 됩니다 · 뒤에 경로 없이 도메인까지만 입력):
+                    </div>
+                    <div class="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
+                      <code class="px-2 py-1 rounded bg-gray-950 border border-gray-800 text-sky-300 font-mono text-[11px]">
+                        {window.location.origin}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(window.location.origin);
+                          setCopiedOrigin(true);
+                          setTimeout(() => setCopiedOrigin(false), 1800);
+                        }}
+                        class="px-2.5 py-1 rounded bg-gray-800 hover:bg-gray-700 text-sky-300 font-mono text-[11px]"
+                      >
+                        {copiedOrigin ? "✓ 복사 완료" : "📋 주소 복사"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="p-2 rounded bg-gray-900/70 border border-gray-800/80 space-y-0.5">
+                    <div class="font-semibold text-gray-100">
+                      4단계. 발급된 Client ID 붙여넣기
+                    </div>
+                    <div class="text-gray-400">
+                      생성 완료 팝업의{" "}
+                      <code class="text-amber-300 font-mono">
+                        ...apps.googleusercontent.com
+                      </code>{" "}
+                      값을 복사해 아래에 붙여넣으세요. (GitHub Pages에 내장해 누구나 바로
+                      로그인하게 하려면 저장소{" "}
+                      <code class="text-gray-200 font-mono">
+                        Settings → Actions → Variables
+                      </code>
+                      에 <code class="text-amber-300 font-mono">VITE_GOOGLE_CLIENT_ID</code>
+                      로 등록하면 됩니다.)
+                    </div>
+                  </div>
                 </div>
               </div>
 
