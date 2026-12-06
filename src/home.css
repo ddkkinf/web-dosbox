@@ -31,7 +31,7 @@
 
   /** Launcher Layout */
   .launcher-container {
-    @apply min-h-screen w-full flex flex-col max-w-6xl mx-auto px-4 py-6 md:px-8;
+    @apply min-h-screen w-full flex flex-col max-w-[1800px] mx-auto px-4 py-6 md:px-8;
   }
 
   .launcher-header {
@@ -56,7 +56,8 @@
 
   /** Game Cards */
   .game-grid {
-    @apply grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6;
+    @apply grid gap-5;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   }
 
   .game-card {
