@@ -49,6 +49,10 @@ import {
   writeMirrorFileCaseInsensitive,
 } from "./google-drive/local-mirror";
 import {
+  getDriveSaveHistoryEntry,
+  recordDriveSaveHistory,
+} from "./google-drive/save-history";
+import {
   GameCatalogResult,
   GameConfig,
   GameRuntimeSource,
@@ -692,11 +696,157 @@ function resolveDriveFolderId(game: GameConfig): string {
   throw new Error("Google Drive 게임 폴더 ID를 찾을 수 없습니다.");
 }
 
-function resolveDriveGameRelDirParts(game: GameConfig): string[] {
-  const raw = game.id.startsWith("gdrive:")
-    ? game.id.slice("gdrive:".length)
-    : game.id;
+function resolveDriveGameRelDirPartsFromId(gameId: string): string[] {
+  const raw = gameId.startsWith("gdrive:")
+    ? gameId.slice("gdrive:".length)
+    : gameId;
   return raw.split("/").filter(Boolean);
+}
+
+function resolveDriveGameRelDirParts(game: GameConfig): string[] {
+  return resolveDriveGameRelDirPartsFromId(game.id);
+}
+
+export interface RollbackDriveSaveResult {
+  gameId: string;
+  relPath: string;
+  bytes: Uint8Array;
+  updatedMeta: DriveFileMeta;
+}
+
+function formatShortTimestamp(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/**
+ * Restores a Google Drive save file to either the uploaded snapshot ("uploaded")
+ * or the state right before that upload happened ("previous").
+ * Updates Google Drive, local mirror folder (if connected), and IndexedDB cache,
+ * and records the rollback itself in local history so even a rollback can be undone.
+ */
+export async function rollbackDriveSaveHistoryEntry(
+  entryId: number,
+  target: "uploaded" | "previous" = "uploaded",
+): Promise<RollbackDriveSaveResult> {
+  const entry = await getDriveSaveHistoryEntry(entryId);
+  if (!entry) {
+    throw new Error("선택한 세이브 이력을 찾을 수 없습니다.");
+  }
+
+  const restoreBytes =
+    target === "previous" ? entry.previousBytes : entry.bytes;
+  if (!restoreBytes) {
+    throw new Error("이 이력에는 업로드 직전 스냅샷 데이터가 없습니다.");
+  }
+
+  await ensureValidAccessToken(60_000);
+
+  // Locate current file in the game's Drive folder
+  const currentTree = await listDriveFolderTreeRecursive(entry.folderId);
+  const existing = currentTree.find(
+    (item) => item.relPath.toUpperCase() === entry.relPath.toUpperCase(),
+  );
+  const finalRelPath = existing?.relPath || entry.relPath;
+  const parts = finalRelPath.split("/").filter(Boolean);
+  const fileName = parts.pop()!;
+  const mime = guessMimeType(fileName);
+
+  // Capture current Drive bytes before overwriting so the rollback itself can be undone
+  let beforeRollbackBytes: Uint8Array | undefined;
+  if (existing) {
+    try {
+      beforeRollbackBytes = await downloadDriveFileBytes(existing.file.id);
+    } catch {
+      // Ignore if current remote file cannot be read
+    }
+  }
+
+  let updatedMeta: DriveFileMeta;
+  if (existing) {
+    updatedMeta = await updateDriveFileBytes(
+      existing.file.id,
+      restoreBytes,
+      mime,
+    );
+  } else {
+    const folderCache = new Map<string, string>();
+    const parentId =
+      parts.length > 0
+        ? await ensureDriveFolderPath(entry.folderId, parts, folderCache)
+        : entry.folderId;
+    updatedMeta = await uploadNewDriveFile(
+      parentId,
+      fileName,
+      restoreBytes,
+      mime,
+    );
+  }
+
+  // Keep local mirror folder in sync if configured and writable
+  const mirrorRoot = getActiveDriveMirrorHandle();
+  if (mirrorRoot && (await ensureMirrorHandleWritable(mirrorRoot, false))) {
+    try {
+      const relDirParts = resolveDriveGameRelDirPartsFromId(entry.gameId);
+      const gameMirrorDir = await getGameMirrorDirHandle(
+        mirrorRoot,
+        relDirParts,
+        true,
+      );
+      if (gameMirrorDir) {
+        await writeMirrorFileCaseInsensitive(
+          gameMirrorDir,
+          finalRelPath,
+          restoreBytes,
+          { backupInitial: false },
+        );
+      }
+    } catch (err) {
+      console.warn("Mirror sync during rollback warning:", err);
+    }
+  }
+
+  // Keep IndexedDB Drive cache in sync
+  await putCachedDriveFile({
+    gameId: entry.gameId,
+    relPath: finalRelPath,
+    fileId: updatedMeta.id,
+    md5Checksum: updatedMeta.md5Checksum,
+    modifiedTime: updatedMeta.modifiedTime,
+    size: restoreBytes.byteLength,
+    bytes: restoreBytes,
+  });
+
+  // Record this rollback itself in local history
+  await recordDriveSaveHistory({
+    gameId: entry.gameId,
+    gameTitle: entry.gameTitle,
+    folderId: entry.folderId,
+    relPath: finalRelPath,
+    fileId: updatedMeta.id,
+    action: "rollback",
+    size: restoreBytes.byteLength,
+    md5: (updatedMeta.md5Checksum || md5Hex(restoreBytes)).toLowerCase(),
+    bytes: restoreBytes,
+    previousSize: beforeRollbackBytes?.byteLength,
+    previousMd5: beforeRollbackBytes
+      ? md5Hex(beforeRollbackBytes).toLowerCase()
+      : undefined,
+    previousBytes: beforeRollbackBytes,
+    userEmail: getGoogleUserProfile()?.email || entry.userEmail,
+    note:
+      target === "previous"
+        ? `${formatShortTimestamp(entry.createdAt)} 업로드 직전 상태로 롤백`
+        : `${formatShortTimestamp(entry.createdAt)} 버전으로 롤백`,
+  });
+
+  return {
+    gameId: entry.gameId,
+    relPath: finalRelPath,
+    bytes: restoreBytes,
+    updatedMeta,
+  };
 }
 
 /**
@@ -714,6 +864,7 @@ export function createGoogleDriveRuntimeSource(
   const initialMirrorRoot = getActiveDriveMirrorHandle();
 
   const remoteFilesByUpperPath = new Map<string, DriveTreeEntry>();
+  const lastKnownRemoteBytesByUpperPath = new Map<string, Uint8Array>();
   const subfolderIdCache = new Map<string, string>();
   const backupFolderIdCache = new Map<string, string>();
   let backupRootFolderId: string | null = null;
@@ -795,6 +946,7 @@ export function createGoogleDriveRuntimeSource(
       const remoteTree = await listDriveFolderTreeRecursive(folderId);
 
       remoteFilesByUpperPath.clear();
+      lastKnownRemoteBytesByUpperPath.clear();
       for (const item of remoteTree) {
         remoteFilesByUpperPath.set(item.relPath.toUpperCase(), item);
       }
@@ -882,6 +1034,14 @@ export function createGoogleDriveRuntimeSource(
           });
 
           await runWithConcurrency(toPushLocalNewer, 4, async ({ item, bytes }) => {
+            let previousBytes: Uint8Array | undefined;
+            if (!isMetadataOrCoverFile(item.relPath)) {
+              try {
+                previousBytes = await downloadDriveFileBytes(item.file.id);
+              } catch {
+                // Ignore if previous remote version cannot be fetched
+              }
+            }
             const updatedMeta = await updateDriveFileBytes(
               item.file.id,
               bytes,
@@ -891,6 +1051,30 @@ export function createGoogleDriveRuntimeSource(
               relPath: item.relPath,
               file: updatedMeta,
             });
+            lastKnownRemoteBytesByUpperPath.set(
+              item.relPath.toUpperCase(),
+              bytes.slice(),
+            );
+            if (!isMetadataOrCoverFile(item.relPath)) {
+              await recordDriveSaveHistory({
+                gameId: game.id,
+                gameTitle: game.title,
+                folderId,
+                relPath: item.relPath,
+                fileId: updatedMeta.id,
+                action: "mirror-sync",
+                size: bytes.byteLength,
+                md5: (updatedMeta.md5Checksum || md5Hex(bytes)).toLowerCase(),
+                bytes,
+                previousSize: previousBytes?.byteLength,
+                previousMd5: previousBytes
+                  ? md5Hex(previousBytes).toLowerCase()
+                  : undefined,
+                previousBytes,
+                userEmail: getGoogleUserProfile()?.email,
+                note: "로컬 캐시 폴더 최신 파일 자동 동기화",
+              });
+            }
             pushed += 1;
             onProgress?.({
               phase: "restoring-saves",
@@ -962,6 +1146,12 @@ export function createGoogleDriveRuntimeSource(
       for (const item of gameEntries) {
         const bytes = readyFiles.get(item.relPath);
         if (!bytes) continue;
+        if (!lastKnownRemoteBytesByUpperPath.has(item.relPath.toUpperCase())) {
+          lastKnownRemoteBytesByUpperPath.set(
+            item.relPath.toUpperCase(),
+            bytes.slice(),
+          );
+        }
         writeFileToDosFs(dosFs, item.relPath, bytes);
         mounted += 1;
         if (mounted === gameEntries.length || mounted % 20 === 0) {
@@ -977,8 +1167,20 @@ export function createGoogleDriveRuntimeSource(
 
     async saveFile(relPath: string, bytes: Uint8Array) {
       const cleanRel = relPath.replace(/^\/+/, "");
-      const existing = remoteFilesByUpperPath.get(cleanRel.toUpperCase());
+      const upperKey = cleanRel.toUpperCase();
+      const existing = remoteFilesByUpperPath.get(upperKey);
       const finalRelPath = existing?.relPath || cleanRel;
+
+      // Capture previous remote bytes before overwriting for local rollback history
+      let previousBytes = lastKnownRemoteBytesByUpperPath.get(
+        finalRelPath.toUpperCase(),
+      );
+      if (!previousBytes && existing && !activeGameMirrorDir) {
+        const cachedPrev = await getCachedDriveFile(game.id, finalRelPath);
+        if (cachedPrev?.bytes) {
+          previousBytes = cachedPrev.bytes;
+        }
+      }
 
       // 1. Persist locally first (real local mirror folder if configured, otherwise IndexedDB)
       if (activeGameMirrorDir) {
@@ -1022,6 +1224,10 @@ export function createGoogleDriveRuntimeSource(
         relPath: finalRelPath,
         file: updatedMeta,
       });
+      lastKnownRemoteBytesByUpperPath.set(
+        finalRelPath.toUpperCase(),
+        bytes.slice(),
+      );
 
       if (!activeGameMirrorDir) {
         await putCachedDriveFile({
@@ -1035,7 +1241,48 @@ export function createGoogleDriveRuntimeSource(
         });
       }
 
+      // 4. Record local upload history snapshot (last 50 entries) for safe rollback
+      if (!isMetadataOrCoverFile(finalRelPath)) {
+        await recordDriveSaveHistory({
+          gameId: game.id,
+          gameTitle: game.title,
+          folderId,
+          relPath: finalRelPath,
+          fileId: updatedMeta.id,
+          action: "auto-save",
+          size: bytes.byteLength,
+          md5: (updatedMeta.md5Checksum || md5Hex(bytes)).toLowerCase(),
+          bytes,
+          previousSize: previousBytes?.byteLength,
+          previousMd5: previousBytes
+            ? md5Hex(previousBytes).toLowerCase()
+            : undefined,
+          previousBytes,
+          userEmail: getGoogleUserProfile()?.email,
+        });
+      }
+
       return { relPath: finalRelPath };
+    },
+
+    syncAfterExternalRestore(relPath, bytes, meta) {
+      const cleanRel = relPath.replace(/^\/+/, "");
+      const upper = cleanRel.toUpperCase();
+      lastKnownRemoteBytesByUpperPath.set(upper, bytes.slice());
+      if (meta) {
+        const existing = remoteFilesByUpperPath.get(upper);
+        remoteFilesByUpperPath.set(upper, {
+          relPath: existing?.relPath || cleanRel,
+          file: {
+            id: meta.id,
+            name: meta.name || cleanRel.split("/").pop() || cleanRel,
+            mimeType: existing?.file.mimeType || guessMimeType(cleanRel),
+            md5Checksum: meta.md5Checksum,
+            modifiedTime: meta.modifiedTime,
+            size: String(bytes.byteLength),
+          },
+        });
+      }
     },
 
     async readSavedFile(relPath: string): Promise<Uint8Array | null> {

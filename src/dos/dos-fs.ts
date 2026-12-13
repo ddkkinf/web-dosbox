@@ -164,6 +164,7 @@ function listEmscriptenGameFiles(emFs: any): string[] {
 export interface DosFsWatcher {
   stop: () => void;
   flushNow: () => void;
+  markClean: (relPath: string, bytes: Uint8Array) => void;
 }
 
 /**
@@ -284,6 +285,23 @@ export function watchDosFsDirectoryChanges(
       scanForChanges();
       doFlush();
     },
+    markClean(relPath: string, bytes: Uint8Array) {
+      const cleanRel = relPath.replace(/^\/+/, "");
+      const fullPath = "/" + cleanRel;
+      let mtimeMs = Date.now();
+      try {
+        const stat = emFs.stat(fullPath);
+        mtimeMs = stat.mtime.getTime();
+      } catch {
+        // Fallback to current time
+      }
+      snapshots.set(cleanRel, {
+        mtimeMs,
+        size: bytes.byteLength,
+        hash: fnv1aHash(bytes),
+      });
+      pendingStats.delete(cleanRel);
+    },
     stop() {
       window.clearInterval(intervalId);
       if (flushTimer !== null) {
@@ -338,11 +356,6 @@ export function writeDosFsFileCaseInsensitive(
     (rel) => rel.toUpperCase() === targetUpper,
   );
   const finalRel = existing || normalized;
-  const fullPath = "/" + finalRel;
-
-  if (emFs.analyzePath(fullPath).exists) {
-    emFs.unlink(fullPath);
-  }
-  dosFs.createFile(fullPath, bytes);
+  writeFileToDosFs(dosFs, finalRel, bytes);
   return finalRel;
 }

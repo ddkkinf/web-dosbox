@@ -67,6 +67,13 @@ export interface GameRuntimeSource {
   /** Restores saves to their initial state */
   resetSaves(): Promise<{ message: string }>;
 
+  /** Updates in-memory sync state when a save file is externally restored (e.g. rollback) */
+  syncAfterExternalRestore?(
+    relPath: string,
+    bytes: Uint8Array,
+    meta?: { id: string; name?: string; md5Checksum?: string; modifiedTime?: string },
+  ): void;
+
   /** Optional cleanup hook called when the game session unmounts */
   dispose?(): void;
 }

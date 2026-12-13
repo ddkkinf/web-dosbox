@@ -23,7 +23,13 @@ import {
   getBlockedHandler,
   restoreAddEventListener,
 } from "../event";
-import { GameConfig, GameRuntimeSource, MountProgress } from "../sources";
+import {
+  GameConfig,
+  GameRuntimeSource,
+  MountProgress,
+  RollbackDriveSaveResult,
+} from "../sources";
+import { SaveHistoryModal } from "./SaveHistoryModal";
 import { VirtualKeyboard } from "./VirtualKeyboard";
 
 const JOYSTICK_MAPS = [
@@ -243,6 +249,24 @@ const PRINCE_NUMPAD_TO_NAV: Record<number, number> = {
   99: 34, // Numpad3 -> PageDown
 };
 
+const TOUCH_MOVE_TO_DOWN_MS = 28;
+const TOUCH_MIN_CLICK_HOLD_MS = 60;
+const TOUCH_DRAG_THRESHOLD_PX = 8;
+const TOUCH_RIGHT_CLICK_MAX_DRIFT_PX = 16;
+
+function detectTouchPrimaryDevice(): boolean {
+  if (typeof window === "undefined") return false;
+  const coarseOnly =
+    window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches ??
+    false;
+  if (coarseOnly) return true;
+  const hasTouch =
+    "ontouchstart" in window || (navigator?.maxTouchPoints ?? 0) > 0;
+  const finePointer =
+    window.matchMedia?.("(pointer: fine)")?.matches ?? false;
+  return hasTouch && !finePointer;
+}
+
 export interface GameProps {
   game: GameConfig;
   source: GameRuntimeSource;
@@ -253,10 +277,17 @@ export function Game({ game, source, onExit }: GameProps) {
   const [width, setWidth] = useState(640);
   const [height, setHeight] = useState(480);
 
+  const [isTouchPrimary] = useState<boolean>(() => detectTouchPrimaryDevice());
+  const [mobileInputMode, setMobileInputMode] = useState<"mouse" | "joystick">(
+    "mouse",
+  );
+
   const [joystickCode, setJoystickCode] = useState<number | null>(null);
   const joystickCodeBefore = useRef<number | null>(null);
 
   const [enabledToggleFns, setEnabledToggleFns] = useState(false);
+  const [showSaveHistoryModal, setShowSaveHistoryModal] = useState(false);
+  const showSaveHistoryModalRef = useRef(false);
   const [enabledToggleFullscreen, setEnabledToggleFullscreen] = useState(false);
   const [enabledToggleKeyboard, setEnabledToggleKeyboard] = useState(
     game.id.includes("water2"),
@@ -266,7 +297,8 @@ export function Game({ game, source, onExit }: GameProps) {
       game.id.toLowerCase().includes("prince") ||
       game.entry.toUpperCase() === "KOEI.COM",
   );
-  const isNativeAutolock = game.useMouse ?? isHighRewardGame(game);
+  const isNativeAutolock =
+    !isTouchPrimary && (game.useMouse ?? isHighRewardGame(game));
   const [isPointerLocked, setIsPointerLocked] = useState(false);
   const [autoLockMouse, setAutoLockMouse] = useState<boolean>(isNativeAutolock);
   const [mouseSens, setMouseSens] = useState<number>(() => {
@@ -353,6 +385,7 @@ export function Game({ game, source, onExit }: GameProps) {
   }, [syncDosMouseCapture]);
 
   const screen = useRef<HTMLDivElement>(null);
+  const canvasContainer = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const mobileController = useRef<HTMLDivElement>(null);
 
@@ -484,6 +517,12 @@ export function Game({ game, source, onExit }: GameProps) {
 
   const handleDocumentKeyDown = useCallback(
     (e: KeyboardEvent) => {
+      if (showSaveHistoryModalRef.current) {
+        if (e.key === "Escape") {
+          setShowSaveHistoryModal(false);
+        }
+        return;
+      }
       // Allow browser DevTools shortcuts (F12, Cmd+Option+I)
       if (e.metaKey) {
         return;
@@ -508,6 +547,9 @@ export function Game({ game, source, onExit }: GameProps) {
 
   const handleDocumentKeyUp = useCallback(
     (e: KeyboardEvent) => {
+      if (showSaveHistoryModalRef.current) {
+        return;
+      }
       const existing = pressedKeysRef.current.get(e.code);
       if (existing) {
         e.preventDefault();
@@ -539,6 +581,351 @@ export function Game({ game, source, onExit }: GameProps) {
   }, [joystickCode, joystickCodeBefore, handleKeyDown, handleKeyUp]);
 
   useEffect(() => {
+    if (mobileInputMode !== "joystick" || !mobileController.current) {
+      setJoystickCode(null);
+      return;
+    }
+
+    const joystick = nipple.create({
+      zone: mobileController.current,
+    });
+
+    joystick.on("move", (_, data) => {
+      if (data.force > 0.3) {
+        setJoystickCode(
+          JOYSTICK_MAPS[
+            (Math.floor((data.angle.degree - 22.5) / 45) + 8) % 8
+          ],
+        );
+      } else {
+        setJoystickCode(null);
+      }
+    });
+
+    joystick.on("end", () => {
+      setJoystickCode(null);
+    });
+
+    return () => {
+      setJoystickCode(null);
+      joystick.destroy();
+    };
+  }, [mobileInputMode]);
+
+  // Translate touch gestures on the game canvas into reliable DOSBox mouse events:
+  // - Single tap: move DOS cursor to tap position -> left click (held >= 60ms so polling games catch it)
+  // - Single-finger drag: left-button drag across the canvas
+  // - Two-finger tap: right click (cancel / menu in DOS games)
+  useEffect(() => {
+    const container = canvasContainer.current;
+    if (!container || mobileInputMode !== "mouse") return;
+
+    const state: {
+      activeTouchId: number | null;
+      button: 0 | 2;
+      startX: number;
+      startY: number;
+      lastX: number;
+      lastY: number;
+      downFired: boolean;
+      downAt: number;
+      pendingRelease: boolean;
+      downTimer: number | null;
+      upTimer: number | null;
+    } = {
+      activeTouchId: null,
+      button: 0,
+      startX: 0,
+      startY: 0,
+      lastX: 0,
+      lastY: 0,
+      downFired: false,
+      downAt: 0,
+      pendingRelease: false,
+      downTimer: null,
+      upTimer: null,
+    };
+
+    const dispatchMouse = (
+      type: "mousemove" | "mousedown" | "mouseup",
+      clientX: number,
+      clientY: number,
+      button: 0 | 2 = 0,
+      buttons = 0,
+    ) => {
+      const el = canvas.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const clampedX = Math.max(rect.left, Math.min(rect.right - 1, clientX));
+      const clampedY = Math.max(rect.top, Math.min(rect.bottom - 1, clientY));
+      const scrollX =
+        typeof window.scrollX !== "undefined"
+          ? window.scrollX
+          : window.pageXOffset;
+      const scrollY =
+        typeof window.scrollY !== "undefined"
+          ? window.scrollY
+          : window.pageYOffset;
+      const pageX = clampedX + scrollX;
+      const pageY = clampedY + scrollY;
+      const mouseEvent = new MouseEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: clampedX,
+        clientY: clampedY,
+        screenX: clampedX,
+        screenY: clampedY,
+        button,
+        buttons,
+      });
+      // Ensure pageX/pageY match clientX/clientY + scroll on WebKit/iOS Safari
+      // where synthetic MouseEvent.pageX/pageY can otherwise default to 0.
+      if (mouseEvent.pageX !== pageX) {
+        Object.defineProperty(mouseEvent, "pageX", { value: pageX });
+      }
+      if (mouseEvent.pageY !== pageY) {
+        Object.defineProperty(mouseEvent, "pageY", { value: pageY });
+      }
+      el.dispatchEvent(mouseEvent);
+    };
+
+    const scheduleRelease = (delayMs: number) => {
+      if (state.upTimer !== null) {
+        window.clearTimeout(state.upTimer);
+        state.upTimer = null;
+      }
+      if (delayMs <= 0) {
+        if (state.downFired) {
+          dispatchMouse("mouseup", state.lastX, state.lastY, state.button, 0);
+          state.downFired = false;
+        }
+        state.activeTouchId = null;
+        state.pendingRelease = false;
+        return;
+      }
+      state.upTimer = window.setTimeout(() => {
+        state.upTimer = null;
+        if (state.downFired) {
+          dispatchMouse("mouseup", state.lastX, state.lastY, state.button, 0);
+          state.downFired = false;
+        }
+        state.activeTouchId = null;
+        state.pendingRelease = false;
+      }, delayMs);
+    };
+
+    const scheduleMouseDown = () => {
+      if (state.downTimer !== null) {
+        window.clearTimeout(state.downTimer);
+        state.downTimer = null;
+      }
+      state.downTimer = window.setTimeout(() => {
+        state.downTimer = null;
+        const buttonsMask = state.button === 0 ? 1 : 2;
+        dispatchMouse(
+          "mousedown",
+          state.lastX,
+          state.lastY,
+          state.button,
+          buttonsMask,
+        );
+        state.downFired = true;
+        state.downAt = performance.now();
+        if (state.pendingRelease) {
+          state.pendingRelease = false;
+          scheduleRelease(TOUCH_MIN_CLICK_HOLD_MS);
+        }
+      }, TOUCH_MOVE_TO_DOWN_MS);
+    };
+
+    const flushPendingTap = (completeQuickTap: boolean) => {
+      if (state.downTimer !== null) {
+        window.clearTimeout(state.downTimer);
+        state.downTimer = null;
+        if (completeQuickTap && state.pendingRelease) {
+          const buttonsMask = state.button === 0 ? 1 : 2;
+          dispatchMouse(
+            "mousedown",
+            state.lastX,
+            state.lastY,
+            state.button,
+            buttonsMask,
+          );
+          dispatchMouse("mouseup", state.lastX, state.lastY, state.button, 0);
+        }
+      }
+      if (state.upTimer !== null) {
+        window.clearTimeout(state.upTimer);
+        state.upTimer = null;
+      }
+      if (state.downFired) {
+        dispatchMouse("mouseup", state.lastX, state.lastY, state.button, 0);
+        state.downFired = false;
+      }
+      state.activeTouchId = null;
+      state.pendingRelease = false;
+    };
+
+    const findTouch = (list: TouchList, id: number): Touch | null => {
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].identifier === id) return list[i];
+      }
+      return null;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      // Prevent Emscripten SDL's raw touchstart listener and browser synthetic click/zoom
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.target !== canvas.current && state.activeTouchId === null) {
+        return;
+      }
+
+      if (e.touches.length >= 2) {
+        if (state.activeTouchId === null) {
+          const first = e.touches[0];
+          state.activeTouchId = first.identifier;
+          state.button = 2;
+          state.startX = state.lastX = first.clientX;
+          state.startY = state.lastY = first.clientY;
+          state.downFired = false;
+          state.downAt = 0;
+          state.pendingRelease = false;
+          dispatchMouse("mousemove", first.clientX, first.clientY, 0, 0);
+          scheduleMouseDown();
+          return;
+        }
+
+        if (!state.downFired) {
+          state.button = 2;
+          scheduleMouseDown();
+          return;
+        }
+
+        const drift = Math.hypot(
+          state.lastX - state.startX,
+          state.lastY - state.startY,
+        );
+        if (state.button === 0 && drift <= TOUCH_RIGHT_CLICK_MAX_DRIFT_PX) {
+          // Convert early two-finger tap into right click
+          dispatchMouse("mouseup", state.lastX, state.lastY, 0, 0);
+          state.button = 2;
+          dispatchMouse("mousedown", state.lastX, state.lastY, 2, 2);
+          state.downFired = true;
+          state.downAt = performance.now();
+        }
+        return;
+      }
+
+      // Single-finger tap: flush any unfinished previous tap so double-tap works cleanly
+      flushPendingTap(true);
+
+      const touch = e.changedTouches[0] || e.touches[0];
+      if (!touch) return;
+
+      state.activeTouchId = touch.identifier;
+      state.button = 0;
+      state.startX = state.lastX = touch.clientX;
+      state.startY = state.lastY = touch.clientY;
+      state.downFired = false;
+      state.downAt = 0;
+      state.pendingRelease = false;
+
+      // Move DOS cursor to the touched coordinate first, then press left mouse button
+      dispatchMouse("mousemove", touch.clientX, touch.clientY, 0, 0);
+      scheduleMouseDown();
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (state.activeTouchId === null) return;
+      const touch =
+        findTouch(e.touches, state.activeTouchId) ||
+        findTouch(e.changedTouches, state.activeTouchId);
+      if (!touch) return;
+
+      state.lastX = touch.clientX;
+      state.lastY = touch.clientY;
+
+      if (!state.downFired && state.downTimer !== null) {
+        const dist = Math.hypot(
+          touch.clientX - state.startX,
+          touch.clientY - state.startY,
+        );
+        if (dist >= TOUCH_DRAG_THRESHOLD_PX) {
+          window.clearTimeout(state.downTimer);
+          state.downTimer = null;
+          const buttonsMask = state.button === 0 ? 1 : 2;
+          dispatchMouse(
+            "mousedown",
+            state.startX,
+            state.startY,
+            state.button,
+            buttonsMask,
+          );
+          state.downFired = true;
+          state.downAt = performance.now();
+        }
+      }
+
+      const buttonsMask = state.downFired ? (state.button === 0 ? 1 : 2) : 0;
+      dispatchMouse("mousemove", touch.clientX, touch.clientY, 0, buttonsMask);
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (state.activeTouchId === null) return;
+      const ended = findTouch(e.changedTouches, state.activeTouchId);
+      if (!ended && e.touches.length > 0) return;
+
+      if (ended) {
+        state.lastX = ended.clientX;
+        state.lastY = ended.clientY;
+      }
+
+      if (!state.downFired) {
+        if (state.downTimer !== null) {
+          state.pendingRelease = true;
+        } else {
+          state.activeTouchId = null;
+        }
+        return;
+      }
+
+      const elapsed = performance.now() - state.downAt;
+      const remaining = Math.max(0, TOUCH_MIN_CLICK_HOLD_MS - elapsed);
+      scheduleRelease(remaining);
+    };
+
+    const onTouchCancel = (e: TouchEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      flushPendingTap(false);
+    };
+
+    const opts: AddEventListenerOptions = { capture: true, passive: false };
+    container.addEventListener("touchstart", onTouchStart, opts);
+    container.addEventListener("touchmove", onTouchMove, opts);
+    container.addEventListener("touchend", onTouchEnd, opts);
+    container.addEventListener("touchcancel", onTouchCancel, opts);
+
+    return () => {
+      container.removeEventListener("touchstart", onTouchStart, true);
+      container.removeEventListener("touchmove", onTouchMove, true);
+      container.removeEventListener("touchend", onTouchEnd, true);
+      container.removeEventListener("touchcancel", onTouchCancel, true);
+      flushPendingTap(false);
+    };
+  }, [mobileInputMode]);
+
+  useEffect(() => {
     handleResize();
 
     document.addEventListener("fullscreenchange", handleFullScreenChange);
@@ -547,14 +934,9 @@ export function Game({ game, source, onExit }: GameProps) {
 
     let disposed = false;
     let watcher: DosFsWatcher | undefined;
-    let joystick: ReturnType<typeof nipple.create> | undefined;
 
     const boot = async () => {
-      if (!canvas.current || !mobileController.current) return;
-
-      joystick = nipple.create({
-        zone: mobileController.current,
-      });
+      if (!canvas.current) return;
 
       blockAddEventListener(document, ["keydown", "keyup", "keypress"]);
 
@@ -573,7 +955,7 @@ export function Game({ game, source, onExit }: GameProps) {
         });
         if (disposed) return;
         setMountProgress(null);
-        applyHighRewardFixes(fs, game);
+        applyHighRewardFixes(fs, game, { unlockedMouseMode: isTouchPrimary });
 
         watcher = watchDosFsDirectoryChanges(
           fs,
@@ -673,22 +1055,6 @@ export function Game({ game, source, onExit }: GameProps) {
         document.addEventListener("keyup", handleDocumentKeyUp);
         window.addEventListener("blur", releaseAllPressedKeys);
         window.focus();
-
-        joystick.on("move", (_, data) => {
-          if (data.force > 0.3) {
-            setJoystickCode(
-              JOYSTICK_MAPS[
-                (Math.floor((data.angle.degree - 22.5) / 45) + 8) % 8
-              ],
-            );
-          } else {
-            setJoystickCode(null);
-          }
-        });
-
-        joystick.on("end", () => {
-          setJoystickCode(null);
-        });
       } catch (err) {
         restoreAddEventListener(document);
         setMountProgress(null);
@@ -708,7 +1074,6 @@ export function Game({ game, source, onExit }: GameProps) {
       watcher?.stop();
       watcherRef.current = null;
       disposed = true;
-      joystick?.destroy();
       try {
         ciRef.current?.exit?.();
       } catch {
@@ -732,6 +1097,42 @@ export function Game({ game, source, onExit }: GameProps) {
     handleDocumentKeyUp,
     releaseAllPressedKeys,
   ]);
+
+  useEffect(() => {
+    showSaveHistoryModalRef.current = showSaveHistoryModal;
+    if (showSaveHistoryModal) {
+      releaseAllPressedKeys();
+      if (document.pointerLockElement === canvas.current) {
+        document.exitPointerLock?.();
+      }
+    }
+  }, [releaseAllPressedKeys, showSaveHistoryModal]);
+
+  const handleSaveHistoryRolledBack = useCallback(
+    (result: RollbackDriveSaveResult) => {
+      if (result.gameId === game.id && dosFsRef.current) {
+        try {
+          const actualRel = writeDosFsFileCaseInsensitive(
+            dosFsRef.current,
+            result.relPath,
+            result.bytes,
+          );
+          watcherRef.current?.markClean(actualRel, result.bytes);
+          source.syncAfterExternalRestore?.(
+            result.relPath,
+            result.bytes,
+            result.updatedMeta,
+          );
+        } catch (err) {
+          console.warn("Failed to apply rolled-back save to live DOS FS:", err);
+        }
+      }
+      setToastMessage(
+        `${result.relPath} 롤백 완료 (게임 내 불러오기 또는 재시작으로 반영)`,
+      );
+    },
+    [game.id, source],
+  );
 
   const toggleFns = useCallback(() => {
     setEnabledToggleFns(!enabledToggleFns);
@@ -972,34 +1373,64 @@ export function Game({ game, source, onExit }: GameProps) {
           </div>
 
           <div class="flex flex-row items-center gap-1 landscape:flex-col">
-            <button
-              type="button"
-              class={`game__header__item px-2 text-[11px] font-mono ${
-                isPointerLocked
-                  ? "text-emerald-300 bg-emerald-500/20"
-                  : autoLockMouse
-                    ? "text-amber-300 bg-amber-500/15"
-                    : "text-gray-400"
-              }`}
-              title={
-                isNativeAutolock
-                  ? "마우스 게임 안 고정 (게임 화면 클릭 또는 이 버튼 클릭 시 고정 · ESC로 해제)"
-                  : autoLockMouse
-                    ? "마우스 게임 안 고정 ON (화면 클릭 시 고정·ESC 해제 / 누르면 자유 커서 모드)"
-                    : "마우스 게임 안 고정 OFF (누르면 켜지고 게임 안에서만 커서 이동)"
-              }
-              onClick={togglePointerLock}
-            >
-              {isPointerLocked ? "🔒" : "🖱️"}
-            </button>
-            <button
-              type="button"
-              class="game__header__item px-1.5 text-[11px] font-mono text-sky-300"
-              title="마우스/터치패드 감도 변경 (0.5x ~ 2x)"
-              onClick={cycleMouseSensitivity}
-            >
-              {mouseSens}x
-            </button>
+            {isTouchPrimary ? (
+              <button
+                type="button"
+                class={`game__header__item px-2 text-[11px] font-mono ${
+                  mobileInputMode === "mouse"
+                    ? "text-sky-300 bg-sky-500/20"
+                    : "text-amber-300 bg-amber-500/20"
+                }`}
+                title={
+                  mobileInputMode === "mouse"
+                    ? "터치 마우스 모드 (탭=좌클릭 · 두 손가락 탭=우클릭 · 누르면 조이스틱 전환)"
+                    : "가상 조이스틱 모드 (누르면 터치 마우스 모드로 전환)"
+                }
+                onClick={() => {
+                  const next =
+                    mobileInputMode === "mouse" ? "joystick" : "mouse";
+                  setMobileInputMode(next);
+                  setToastMessage(
+                    next === "mouse"
+                      ? "👆 터치 마우스 모드 (탭=좌클릭 · 두 손가락 탭=우클릭)"
+                      : "🕹️ 가상 조이스틱 모드 (드래그로 8방향 이동)",
+                  );
+                }}
+              >
+                {mobileInputMode === "mouse" ? "👆" : "🕹️"}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  class={`game__header__item px-2 text-[11px] font-mono ${
+                    isPointerLocked
+                      ? "text-emerald-300 bg-emerald-500/20"
+                      : autoLockMouse
+                        ? "text-amber-300 bg-amber-500/15"
+                        : "text-gray-400"
+                  }`}
+                  title={
+                    isNativeAutolock
+                      ? "마우스 게임 안 고정 (게임 화면 클릭 또는 이 버튼 클릭 시 고정 · ESC로 해제)"
+                      : autoLockMouse
+                        ? "마우스 게임 안 고정 ON (화면 클릭 시 고정·ESC 해제 / 누르면 자유 커서 모드)"
+                        : "마우스 게임 안 고정 OFF (누르면 켜지고 게임 안에서만 커서 이동)"
+                  }
+                  onClick={togglePointerLock}
+                >
+                  {isPointerLocked ? "🔒" : "🖱️"}
+                </button>
+                <button
+                  type="button"
+                  class="game__header__item px-1.5 text-[11px] font-mono text-sky-300"
+                  title="마우스/터치패드 감도 변경 (0.5x ~ 2x)"
+                  onClick={cycleMouseSensitivity}
+                >
+                  {mouseSens}x
+                </button>
+              </>
+            )}
             <button
               type="button"
               class={`game__header__item px-2 text-[11px] font-mono ${enabledTenkeyless ? "text-amber-300" : "game__header__item--disabled"}`}
@@ -1147,6 +1578,32 @@ export function Game({ game, source, onExit }: GameProps) {
             </svg>
             <span>세이브 파일 복원 (가져오기)</span>
           </button>
+          {game.sourceType === "google-drive" && (
+            <button
+              type="button"
+              class="game__header__fns__item"
+              onClick={() => {
+                setEnabledToggleFns(false);
+                setShowSaveHistoryModal(true);
+              }}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                fill="none"
+                viewBox="0 0 24 24"
+                strokeWidth={1.5}
+                stroke="currentColor"
+                className="size-5"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M12 6v6h4.5m4.5 0a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z"
+                />
+              </svg>
+              <span>세이브 업로드 이력 / 롤백</span>
+            </button>
+          )}
           <button
             type="button"
             class="game__header__fns__item"
@@ -1187,8 +1644,11 @@ export function Game({ game, source, onExit }: GameProps) {
       >
         <div
           class="game__canvas"
+          ref={canvasContainer}
           onMouseDownCapture={(e) => {
             if (
+              e.isTrusted &&
+              !isTouchPrimary &&
               autoLockMouse &&
               !isPointerLocked &&
               e.button === 0 &&
@@ -1223,7 +1683,7 @@ export function Game({ game, source, onExit }: GameProps) {
           </div>
         )}
 
-        {autoLockMouse && !isPointerLocked && (
+        {!isTouchPrimary && autoLockMouse && !isPointerLocked && (
           <div class="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-full bg-gray-950/85 border border-amber-500/40 text-[11px] text-amber-200 shadow-lg backdrop-blur-sm whitespace-nowrap">
             🖱️ 게임 화면 클릭 → 마우스 게임 안 고정 ·{" "}
             <span class="font-mono font-bold text-amber-400">ESC</span>로 해제
@@ -1231,11 +1691,17 @@ export function Game({ game, source, onExit }: GameProps) {
         )}
 
         <div
-          class="game__event-blocker"
+          class={`game__event-blocker ${mobileInputMode === "joystick" ? "game__event-blocker--active" : ""}`}
           ref={mobileController}
-          onTouchStart={ignoreStopAndPrevent}
-          onTouchEnd={ignoreStopAndPrevent}
-          onTouchMove={ignoreStopAndPrevent}
+          onTouchStart={
+            mobileInputMode === "joystick" ? ignoreStopAndPrevent : undefined
+          }
+          onTouchEnd={
+            mobileInputMode === "joystick" ? ignoreStopAndPrevent : undefined
+          }
+          onTouchMove={
+            mobileInputMode === "joystick" ? ignoreStopAndPrevent : undefined
+          }
         />
         {enabledToggleKeyboard && (
           <VirtualKeyboard onKeyDown={handleKeyDown} onKeyUp={handleKeyUp} />
@@ -1245,6 +1711,15 @@ export function Game({ game, source, onExit }: GameProps) {
       <div class={`toast ${toastMessage ? "toast--active" : ""}`}>
         {innerToastMessage}
       </div>
+
+      {showSaveHistoryModal && (
+        <SaveHistoryModal
+          initialGameId={game.id}
+          currentGameTitle={game.title}
+          onClose={() => setShowSaveHistoryModal(false)}
+          onRolledBack={handleSaveHistoryRolledBack}
+        />
+      )}
     </div>
   );
 }

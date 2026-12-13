@@ -53,19 +53,27 @@ export function resolveHighRewardMouseYScale(game: GameConfig): number {
  * Runs High Reward-only in-memory fixes on DOSBox MEMFS (never touches disk files).
  * Returns the list of fix names actually applied.
  */
-export function applyHighRewardFixes(dosFs: any, game: GameConfig): string[] {
+export function applyHighRewardFixes(
+  dosFs: any,
+  game: GameConfig,
+  options?: { unlockedMouseMode?: boolean },
+): string[] {
   if (!isHighRewardGame(game)) {
     return [];
   }
 
   const applied: string[] = [];
+  const useMenuMouseBounds =
+    HIGH_REWARD_FIX_FLAGS.menuMouseBounds || Boolean(options?.unlockedMouseMode);
+  const useMenuCursorWarp =
+    HIGH_REWARD_FIX_FLAGS.menuCursorWarp || Boolean(options?.unlockedMouseMode);
 
   const found = readDosFsFileCaseInsensitive(dosFs, "MAIN.EXE");
   if (found) {
     const bytes = found.bytes;
     let mainModified = false;
 
-    if (HIGH_REWARD_FIX_FLAGS.menuMouseBounds) {
+    if (useMenuMouseBounds) {
       if (applyFixMenuMouseBounds(bytes)) {
         applied.push("menuMouseBounds");
         mainModified = true;
@@ -75,7 +83,7 @@ export function applyHighRewardFixes(dosFs: any, game: GameConfig): string[] {
       mainModified = true;
     }
 
-    if (HIGH_REWARD_FIX_FLAGS.menuCursorWarp) {
+    if (useMenuCursorWarp) {
       if (applyFixMenuCursorWarp(bytes)) {
         applied.push("menuCursorWarp");
         mainModified = true;

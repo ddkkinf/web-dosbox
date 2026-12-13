@@ -162,11 +162,23 @@
     @apply absolute inset-x-0 inset-y-0 flex items-center justify-center;
   }
 
-  /* Allow desktop mouse clicks & cursor motion to pass directly to the DOSBox canvas */
-  @media (pointer: fine) {
-    .game__event-blocker {
-      pointer-events: none;
-    }
+  .game__canvas,
+  .game__canvas canvas {
+    touch-action: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  /* By default, allow both desktop mouse clicks and mobile touch-to-mouse directly on the canvas.
+     Only capture touches on .game__event-blocker when mobile virtual joystick mode is explicitly enabled. */
+  .game__event-blocker {
+    pointer-events: none;
+    touch-action: none;
+  }
+
+  .game__event-blocker--active {
+    pointer-events: auto;
   }
 
   /** Toast */
@@ -181,6 +193,7 @@
   /** Virtual Keyboard */
   .virtual-keyboard {
     @apply absolute right-2 bottom-2 select-none border-separate border-spacing-1 z-30;
+    touch-action: none;
     td {
       @apply size-[40px] p-0;
       @apply lg:size-[52px];

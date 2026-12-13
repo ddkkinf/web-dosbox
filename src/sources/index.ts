@@ -11,6 +11,7 @@ export * from "./browser-dir-source";
 export * from "./custom-zip-source";
 export * from "./google-drive/auth";
 export * from "./google-drive/local-mirror";
+export * from "./google-drive/save-history";
 export * from "./google-drive-source";
 
 /**

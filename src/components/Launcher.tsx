@@ -1,6 +1,7 @@
 import fileDialog from "file-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
+  DRIVE_SAVE_HISTORY_CHANGED_EVENT,
   DriveUploadProgress,
   GOOGLE_DRIVE_ROOT_FOLDER_NAME,
   GameConfig,
@@ -20,6 +21,7 @@ import {
   getCachedBrowserSession,
   getCachedGoogleDriveSession,
   getConfiguredGoogleClientId,
+  getDriveSaveHistoryCount,
   getGoogleAuthSession,
   getGoogleUserProfile,
   getLastSignedInGoogleUser,
@@ -41,6 +43,7 @@ import {
   uploadDirectoryHandleToGoogleDrive,
   uploadFileListToGoogleDrive,
 } from "../sources";
+import { SaveHistoryModal } from "./SaveHistoryModal";
 
 type StorageMode = "local" | "google-drive";
 
@@ -149,6 +152,8 @@ export function Launcher({ onSelectGame }: LauncherProps) {
   const [showCustomModal, setShowCustomModal] = useState(false);
   const [showGuideModal, setShowGuideModal] = useState(false);
   const [showDriveConfigModal, setShowDriveConfigModal] = useState(false);
+  const [showSaveHistoryModal, setShowSaveHistoryModal] = useState(false);
+  const [saveHistoryCount, setSaveHistoryCount] = useState<number>(0);
   const [clientIdInput, setClientIdInput] = useState<string>(() =>
     getConfiguredGoogleClientId(),
   );
@@ -192,6 +197,24 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const refreshCount = () => {
+      getDriveSaveHistoryCount().then((count) => {
+        if (active) setSaveHistoryCount(count);
+      });
+    };
+    refreshCount();
+    window.addEventListener(DRIVE_SAVE_HISTORY_CHANGED_EVENT, refreshCount);
+    return () => {
+      active = false;
+      window.removeEventListener(
+        DRIVE_SAVE_HISTORY_CHANGED_EVENT,
+        refreshCount,
+      );
     };
   }, []);
 
@@ -1254,6 +1277,18 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                   </span>
                 </button>
               )}
+              <button
+                type="button"
+                data-skip-auto-reconnect="true"
+                class="launcher-btn-secondary"
+                onClick={() => setShowSaveHistoryModal(true)}
+                title="로컬에 보관된 Google Drive 세이브 업로드 이력(최근 50건) 조회 및 롤백"
+              >
+                <span>
+                  🕒 세이브 이력
+                  {saveHistoryCount > 0 ? ` (${saveHistoryCount})` : ""}
+                </span>
+              </button>
               {!driveMirrorHandle && (
                 <button
                   type="button"
@@ -2346,6 +2381,16 @@ export function Launcher({ onSelectGame }: LauncherProps) {
             </div>
           </div>
         </div>
+      )}
+      {showSaveHistoryModal && (
+        <SaveHistoryModal
+          onClose={() => setShowSaveHistoryModal(false)}
+          onRolledBack={(res) => {
+            setStatusMessage(
+              `Google Drive 세이브 롤백 완료: ${res.relPath} (로컬 캐시 동기화됨)`,
+            );
+          }}
+        />
       )}
     </div>
   );

@@ -17,8 +17,6 @@ const CLIENT_ID_STORAGE_KEY = "web-dosbox-google-client-id";
 const AUTH_SESSION_STORAGE_KEY = "web-dosbox-google-auth-session";
 const LAST_USER_STORAGE_KEY = "web-dosbox-google-last-user";
 const LOGIN_HINT_STORAGE_KEY = "web-dosbox-google-login-hint";
-const DEFAULT_GOOGLE_CLIENT_ID =
-  "270936574452-d6f286kfjpvtnk1dl8ab84c7jfi93e75.apps.googleusercontent.com";
 
 // Non-sensitive scopes: no paid CASA audit required for public deployment.
 // Each user only accesses files created/opened by this app inside their own Google Drive.
@@ -97,10 +95,7 @@ function saveLastSignedInGoogleUser(user: GoogleUserProfile | null): void {
 }
 
 export function getBuiltInGoogleClientId(): string {
-  return (
-    (import.meta.env.VITE_GOOGLE_CLIENT_ID || "").trim() ||
-    DEFAULT_GOOGLE_CLIENT_ID
-  );
+  return (import.meta.env.VITE_GOOGLE_CLIENT_ID || "").trim();
 }
 
 export function getConfiguredGoogleClientId(): string {
