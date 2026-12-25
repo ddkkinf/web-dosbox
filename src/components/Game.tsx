@@ -16,6 +16,7 @@ import {
   isHighRewardGame,
   resolveHighRewardMouseYScale,
 } from "../dos/high-reward";
+import { applyPoksoSamFixes } from "../dos/pokso-sam";
 import {
   EventHandler,
   blockAddEventListener,
@@ -29,6 +30,14 @@ import {
   MountProgress,
   RollbackDriveSaveResult,
 } from "../sources";
+import {
+  detectTouchPrimaryDevice,
+  isPortraitViewport,
+  lockLandscapeOrientation,
+  releaseMobileLandscape,
+  requestMobileLandscape,
+  unlockOrientation,
+} from "../utils/mobile-orientation";
 import { SaveHistoryModal } from "./SaveHistoryModal";
 import { VirtualKeyboard } from "./VirtualKeyboard";
 
@@ -254,19 +263,6 @@ const TOUCH_MIN_CLICK_HOLD_MS = 60;
 const TOUCH_DRAG_THRESHOLD_PX = 8;
 const TOUCH_RIGHT_CLICK_MAX_DRIFT_PX = 16;
 
-function detectTouchPrimaryDevice(): boolean {
-  if (typeof window === "undefined") return false;
-  const coarseOnly =
-    window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches ??
-    false;
-  if (coarseOnly) return true;
-  const hasTouch =
-    "ontouchstart" in window || (navigator?.maxTouchPoints ?? 0) > 0;
-  const finePointer =
-    window.matchMedia?.("(pointer: fine)")?.matches ?? false;
-  return hasTouch && !finePointer;
-}
-
 export interface GameProps {
   game: GameConfig;
   source: GameRuntimeSource;
@@ -278,6 +274,16 @@ export function Game({ game, source, onExit }: GameProps) {
   const [height, setHeight] = useState(480);
 
   const [isTouchPrimary] = useState<boolean>(() => detectTouchPrimaryDevice());
+  const [isPortrait, setIsPortrait] = useState<boolean>(() =>
+    isPortraitViewport(),
+  );
+  const [autoLandscape, setAutoLandscape] = useState<boolean>(
+    () => isTouchPrimary,
+  );
+  const isRotatedLandscape = isTouchPrimary && autoLandscape && isPortrait;
+  const isRotatedLandscapeRef = useRef(isRotatedLandscape);
+  isRotatedLandscapeRef.current = isRotatedLandscape;
+
   const [mobileInputMode, setMobileInputMode] = useState<"mouse" | "joystick">(
     "mouse",
   );
@@ -423,9 +429,11 @@ export function Game({ game, source, onExit }: GameProps) {
   }, [toastMessage]);
 
   const handleResize = useCallback(() => {
+    setIsPortrait(isPortraitViewport());
     if (!screen.current) return;
-    const { width: screenWidth, height: screenHeight } =
-      screen.current.getBoundingClientRect();
+    const screenWidth = screen.current.clientWidth;
+    const screenHeight = screen.current.clientHeight;
+    if (screenWidth <= 0 || screenHeight <= 0) return;
     if (screenWidth / 640 > screenHeight / 480) {
       setWidth(~~((screenHeight * 640) / 480));
       setHeight(screenHeight);
@@ -434,6 +442,21 @@ export function Game({ game, source, onExit }: GameProps) {
       setHeight(~~((screenWidth * 480) / 640));
     }
   }, []);
+
+  useEffect(() => {
+    const rafId = window.requestAnimationFrame(handleResize);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isRotatedLandscape, handleResize]);
+
+  useEffect(() => {
+    const el = screen.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      handleResize();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [handleResize]);
 
   const handleBeforeUnload = useCallback((e: BeforeUnloadEvent) => {
     if (isClearExit.current) {
@@ -592,10 +615,11 @@ export function Game({ game, source, onExit }: GameProps) {
 
     joystick.on("move", (_, data) => {
       if (data.force > 0.3) {
+        const angle = isRotatedLandscapeRef.current
+          ? (data.angle.degree + 90) % 360
+          : data.angle.degree;
         setJoystickCode(
-          JOYSTICK_MAPS[
-            (Math.floor((data.angle.degree - 22.5) / 45) + 8) % 8
-          ],
+          JOYSTICK_MAPS[(Math.floor((angle - 22.5) / 45) + 8) % 8],
         );
       } else {
         setJoystickCode(null);
@@ -657,8 +681,25 @@ export function Game({ game, source, onExit }: GameProps) {
       if (!el) return;
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const clampedX = Math.max(rect.left, Math.min(rect.right - 1, clientX));
-      const clampedY = Math.max(rect.top, Math.min(rect.bottom - 1, clientY));
+      let clampedX: number;
+      let clampedY: number;
+      if (isRotatedLandscapeRef.current) {
+        const uPhys = Math.max(
+          0,
+          Math.min(1, (clientX - rect.left) / rect.width),
+        );
+        const vPhys = Math.max(
+          0,
+          Math.min(1, (clientY - rect.top) / rect.height),
+        );
+        const uCanvas = vPhys;
+        const vCanvas = 1 - uPhys;
+        clampedX = rect.left + uCanvas * Math.max(0, rect.width - 1);
+        clampedY = rect.top + vCanvas * Math.max(0, rect.height - 1);
+      } else {
+        clampedX = Math.max(rect.left, Math.min(rect.right - 1, clientX));
+        clampedY = Math.max(rect.top, Math.min(rect.bottom - 1, clientY));
+      }
       const scrollX =
         typeof window.scrollX !== "undefined"
           ? window.scrollX
@@ -930,6 +971,8 @@ export function Game({ game, source, onExit }: GameProps) {
 
     document.addEventListener("fullscreenchange", handleFullScreenChange);
     window.addEventListener("resize", handleResize);
+    window.addEventListener("orientationchange", handleResize);
+    window.visualViewport?.addEventListener("resize", handleResize);
     window.addEventListener("beforeunload", handleBeforeUnload);
 
     let disposed = false;
@@ -956,6 +999,7 @@ export function Game({ game, source, onExit }: GameProps) {
         if (disposed) return;
         setMountProgress(null);
         applyHighRewardFixes(fs, game, { unlockedMouseMode: isTouchPrimary });
+        applyPoksoSamFixes(fs, game);
 
         watcher = watchDosFsDirectoryChanges(
           fs,
@@ -1086,10 +1130,16 @@ export function Game({ game, source, onExit }: GameProps) {
       document.removeEventListener("fullscreenchange", handleFullScreenChange);
       window.removeEventListener("beforeunload", handleBeforeUnload);
       window.removeEventListener("resize", handleResize);
+      window.removeEventListener("orientationchange", handleResize);
+      window.visualViewport?.removeEventListener("resize", handleResize);
+      if (isTouchPrimary) {
+        releaseMobileLandscape();
+      }
     };
   }, [
     game,
     source,
+    isTouchPrimary,
     handleResize,
     handleBeforeUnload,
     handleFullScreenChange,
@@ -1141,14 +1191,42 @@ export function Game({ game, source, onExit }: GameProps) {
   const toggleFullscreen = useCallback(() => {
     const doc = window.document;
     if (!doc.fullscreenElement) {
-      doc.documentElement.requestFullscreen();
+      const req = doc.documentElement.requestFullscreen?.();
+      if (req && typeof req.then === "function") {
+        req
+          .then(() => {
+            if (isTouchPrimary) {
+              void lockLandscapeOrientation();
+            }
+          })
+          .catch(() => {
+            // Ignore fullscreen request errors on unsupported mobile browsers
+          });
+      }
       if ((navigator as any).keyboard) {
         (navigator as any).keyboard.lock(["Escape"]);
       }
     } else {
-      doc.exitFullscreen();
+      doc.exitFullscreen?.().catch(() => {
+        // Ignore fullscreen exit errors
+      });
+      if (isTouchPrimary) {
+        unlockOrientation();
+      }
     }
-  }, []);
+  }, [isTouchPrimary]);
+
+  const toggleAutoLandscape = useCallback(() => {
+    const next = !autoLandscape;
+    setAutoLandscape(next);
+    if (next) {
+      void requestMobileLandscape();
+      setToastMessage("가로(랜드스케이프) 모드 ON");
+    } else {
+      unlockOrientation();
+      setToastMessage("가로(랜드스케이프) 자동 고정 OFF");
+    }
+  }, [autoLandscape]);
 
   const handleExitGame = useCallback(async () => {
     if (confirm("게임을 종료하고 런처 화면으로 돌아가시겠습니까?")) {
@@ -1310,10 +1388,12 @@ export function Game({ game, source, onExit }: GameProps) {
   }, []);
 
   return (
-    <div class="game">
+    <div
+      class={`game ${isRotatedLandscape ? "game--rotated-landscape" : ""}`}
+    >
       <div class="game__header" onMouseDown={(e) => e.preventDefault()}>
         <div class="game__header__nav">
-          <div class="flex grow flex-row items-center gap-1 landscape:flex-col">
+          <div class="game__header__group grow">
             <button
               type="button"
               class="game__header__item bg-red-800/60 hover:bg-red-700 active:bg-red-800"
@@ -1357,11 +1437,11 @@ export function Game({ game, source, onExit }: GameProps) {
                 />
               </svg>
             </button>
-            <span class="text-xs text-gray-400 font-mono px-2 hidden sm:inline landscape:hidden truncate max-w-[180px]">
+            <span class="game__header__meta text-xs text-gray-400 font-mono px-2 hidden sm:inline landscape:hidden truncate max-w-[180px]">
               {game.title}
             </span>
             <span
-              class={`text-[10px] font-mono px-1.5 py-0.5 rounded border hidden sm:inline landscape:hidden shrink-0 ${
+              class={`game__header__meta text-[10px] font-mono px-1.5 py-0.5 rounded border hidden sm:inline landscape:hidden shrink-0 ${
                 game.sourceType === "google-drive"
                   ? "bg-sky-950/60 text-sky-300 border-sky-700/50"
                   : "bg-gray-900 text-amber-300/90 border-gray-700"
@@ -1372,7 +1452,38 @@ export function Game({ game, source, onExit }: GameProps) {
             </span>
           </div>
 
-          <div class="flex flex-row items-center gap-1 landscape:flex-col">
+          <div class="game__header__group">
+            {isTouchPrimary && (
+              <button
+                type="button"
+                class={`game__header__item px-2 text-[11px] font-mono ${
+                  autoLandscape
+                    ? "text-emerald-300 bg-emerald-500/20"
+                    : "game__header__item--disabled"
+                }`}
+                title={
+                  autoLandscape
+                    ? "자동 가로(랜드스케이프) 모드 ON (누르면 해제)"
+                    : "자동 가로(랜드스케이프) 모드 OFF (누르면 가로 고정)"
+                }
+                onClick={toggleAutoLandscape}
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  strokeWidth={1.5}
+                  stroke="currentColor"
+                  className="size-5"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M3.75 7.5A2.25 2.25 0 0 1 6 5.25h12A2.25 2.25 0 0 1 20.25 7.5v9A2.25 2.25 0 0 1 18 18.75H6A2.25 2.25 0 0 1 3.75 16.5v-9ZM16.5 12h.008v.008H16.5V12Z"
+                  />
+                </svg>
+              </button>
+            )}
             {isTouchPrimary ? (
               <button
                 type="button"
