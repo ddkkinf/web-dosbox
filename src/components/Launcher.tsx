@@ -53,18 +53,27 @@ const ENTRY_OVERRIDES_KEY = "web-dosbox-entry-overrides";
 let lastActiveStorageMode: StorageMode | null = null;
 
 function normalizeGameSelectionId(id: string): string {
-  return id.replace(/^gdrive:/, "");
+  return id.replace(/^gdrive:/, "").normalize("NFC");
 }
 
-function loadJsonRecord(key: string): Record<string, string> {
+function loadJsonRecord(
+  key: string,
+  normalizeKeys = false,
+): Record<string, string> {
   if (typeof window === "undefined") return {};
   try {
     const raw = window.localStorage.getItem(key);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object"
-      ? (parsed as Record<string, string>)
-      : {};
+    if (!parsed || typeof parsed !== "object") return {};
+    if (!normalizeKeys) return parsed as Record<string, string>;
+    const normalized: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string") {
+        normalized[k.normalize("NFC")] = v.normalize("NFC");
+      }
+    }
+    return normalized;
   } catch {
     return {};
   }
@@ -136,11 +145,11 @@ export function Launcher({ onSelectGame }: LauncherProps) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [entryOverrides, setEntryOverrides] = useState<Record<string, string>>(
-    () => loadJsonRecord(ENTRY_OVERRIDES_KEY),
+    () => loadJsonRecord(ENTRY_OVERRIDES_KEY, true),
   );
   const [selectedVariantIds, setSelectedVariantIds] = useState<
     Record<string, string>
-  >(() => loadJsonRecord(SELECTED_VARIANTS_KEY));
+  >(() => loadJsonRecord(SELECTED_VARIANTS_KEY, true));
   const [groupVariants, setGroupVariants] = useState<boolean>(true);
 
   const [searchQuery, setSearchQuery] = useState("");
@@ -1006,8 +1015,8 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     for (const game of filteredGames) {
       const key =
         game.group && game.group.trim()
-          ? `group:${game.group.trim().toLowerCase()}`
-          : game.id;
+          ? `group:${game.group.trim().normalize("NFC").toLowerCase()}`
+          : normalizeGameSelectionId(game.id);
       let list = groupMap.get(key);
       if (!list) {
         list = [];
@@ -1719,6 +1728,11 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                           </label>
                           <select
                             value={game.id}
+                            ref={(el) => {
+                              if (el && el.value !== game.id) {
+                                el.value = game.id;
+                              }
+                            }}
                             onChange={(e) =>
                               handleSelectVariant(
                                 groupKey,
@@ -1728,7 +1742,11 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                             class="w-full px-2.5 py-1.5 rounded bg-gray-900 hover:bg-gray-800 text-xs text-amber-200 font-medium border border-gray-700 cursor-pointer focus:outline-none focus:border-amber-400"
                           >
                             {variants.map((v) => (
-                              <option key={v.id} value={v.id}>
+                              <option
+                                key={v.id}
+                                value={v.id}
+                                selected={v.id === game.id}
+                              >
                                 {v.title} {v.version ? `(${v.version})` : ""}
                               </option>
                             ))}
@@ -1751,6 +1769,11 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                         {execList.length > 1 ? (
                           <select
                             value={activeEntry}
+                            ref={(el) => {
+                              if (el && el.value !== activeEntry) {
+                                el.value = activeEntry;
+                              }
+                            }}
                             onChange={(e) =>
                               handleSelectEntry(
                                 game.id,
@@ -1761,7 +1784,11 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                             class="game-tag bg-gray-800 hover:bg-gray-700 text-gray-200 font-mono border border-gray-700 cursor-pointer focus:outline-none focus:border-amber-400"
                           >
                             {execList.map((exe) => (
-                              <option key={exe} value={exe}>
+                              <option
+                                key={exe}
+                                value={exe}
+                                selected={exe === activeEntry}
+                              >
                                 {exe}
                               </option>
                             ))}
