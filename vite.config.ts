@@ -50,6 +50,14 @@ export default defineConfig({
               .replace("joysticktype=auto", "joysticktype=none")
               .replace("js-dos-cache (", "js-dos-cache-v8 ("),
         },
+        {
+          src: [
+            "node_modules/emulators/dist/emulators.js",
+            "node_modules/emulators/dist/wdosbox-x.js",
+            "node_modules/emulators/dist/wdosbox-x.wasm",
+          ],
+          dest: "static/dosbox-x",
+        },
       ],
     }),
   ],

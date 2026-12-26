@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "dropbox": "^8.2.0",
+    "emulators": "^8.5.3",
     "file-dialog": "0.0.8",
     "file-saver": "^2.0.5",
     "js-dos": "^6.22.60",

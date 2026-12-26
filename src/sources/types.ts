@@ -101,4 +101,6 @@ export interface GameSourceProvider {
 export interface LaunchGameSession {
   game: GameConfig;
   source: GameRuntimeSource;
+  /** Selected emulator core ID (defaults to DEFAULT_DOS_CORE_ID / "js-dos") */
+  coreId?: string;
 }

@@ -1,11 +1,11 @@
 import { useCallback, useState } from "preact/hooks";
+import { getDosCore } from "../cores";
 import { LaunchGameSession } from "../sources";
 import {
   detectTouchPrimaryDevice,
   releaseMobileLandscape,
   requestMobileLandscape,
 } from "../utils/mobile-orientation";
-import { Game } from "./Game";
 import { Launcher } from "./Launcher";
 
 export function App() {
@@ -26,10 +26,14 @@ export function App() {
     setSelectedSession(null);
   }, []);
 
+  const ActiveCoreComponent = selectedSession
+    ? getDosCore(selectedSession.coreId).Component
+    : null;
+
   return (
     <div class="app-root">
-      {selectedSession ? (
-        <Game
+      {selectedSession && ActiveCoreComponent ? (
+        <ActiveCoreComponent
           game={selectedSession.game}
           source={selectedSession.source}
           onExit={handleExitGame}

@@ -43,6 +43,12 @@ import {
   uploadDirectoryHandleToGoogleDrive,
   uploadFileListToGoogleDrive,
 } from "../sources";
+import {
+  DEFAULT_DOS_CORE_ID,
+  DosCoreId,
+  hasDosCore,
+  listDosCores,
+} from "../cores";
 import { SaveHistoryModal } from "./SaveHistoryModal";
 
 type StorageMode = "local" | "google-drive";
@@ -50,6 +56,7 @@ type StorageMode = "local" | "google-drive";
 const STORAGE_MODE_KEY = "web-dosbox-storage-mode";
 const SELECTED_VARIANTS_KEY = "web-dosbox-selected-variants";
 const ENTRY_OVERRIDES_KEY = "web-dosbox-entry-overrides";
+const CORE_OVERRIDES_KEY = "web-dosbox-core-overrides";
 let lastActiveStorageMode: StorageMode | null = null;
 
 function normalizeGameSelectionId(id: string): string {
@@ -147,6 +154,10 @@ export function Launcher({ onSelectGame }: LauncherProps) {
   const [entryOverrides, setEntryOverrides] = useState<Record<string, string>>(
     () => loadJsonRecord(ENTRY_OVERRIDES_KEY, true),
   );
+  const [coreOverrides, setCoreOverrides] = useState<Record<string, string>>(
+    () => loadJsonRecord(CORE_OVERRIDES_KEY, true),
+  );
+  const availableCores = useMemo(() => listDosCores(), []);
   const [selectedVariantIds, setSelectedVariantIds] = useState<
     Record<string, string>
   >(() => loadJsonRecord(SELECTED_VARIANTS_KEY, true));
@@ -158,6 +169,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
   const [customFile, setCustomFile] = useState<File | null>(null);
   const [customEntry, setCustomEntry] = useState("KOEI.COM");
   const [customTitle, setCustomTitle] = useState("");
+  const [customCoreId, setCustomCoreId] = useState<DosCoreId>(DEFAULT_DOS_CORE_ID);
   const [showCustomModal, setShowCustomModal] = useState(false);
   const [showGuideModal, setShowGuideModal] = useState(false);
   const [showDriveConfigModal, setShowDriveConfigModal] = useState(false);
@@ -1054,10 +1066,31 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     });
   }, []);
 
+  const resolveGameCoreId = useCallback(
+    (gameId: string): DosCoreId => {
+      const normalizedId = normalizeGameSelectionId(gameId);
+      const saved = coreOverrides[normalizedId] || coreOverrides[gameId];
+      return hasDosCore(saved) ? saved : DEFAULT_DOS_CORE_ID;
+    },
+    [coreOverrides],
+  );
+
+  const handleCoreChange = useCallback((gameId: string, coreId: DosCoreId) => {
+    setCoreOverrides((prev) => {
+      const next = {
+        ...prev,
+        [normalizeGameSelectionId(gameId)]: coreId,
+      };
+      saveJsonRecord(CORE_OVERRIDES_KEY, next);
+      return next;
+    });
+  }, []);
+
   const handleLaunchGame = (game: GameConfig) => {
     const normalizedId = normalizeGameSelectionId(game.id);
     const chosenEntry =
       entryOverrides[normalizedId] || entryOverrides[game.id] || game.entry;
+    const chosenCoreId = resolveGameCoreId(game.id);
     const resolvedGame: GameConfig = {
       ...game,
       entry: chosenEntry,
@@ -1065,6 +1098,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
     onSelectGame({
       game: resolvedGame,
       source: resolveRuntimeSource(resolvedGame),
+      coreId: chosenCoreId,
     });
   };
 
@@ -1080,9 +1114,15 @@ export function Launcher({ onSelectGame }: LauncherProps) {
 
   const handleLaunchCustom = () => {
     if (!customFile) return;
-    onSelectGame(
-      createCustomZipLaunchSession(customFile, customTitle, customEntry),
+    const session = createCustomZipLaunchSession(
+      customFile,
+      customTitle,
+      customEntry,
     );
+    onSelectGame({
+      ...session,
+      coreId: customCoreId,
+    });
   };
 
   return (
@@ -1806,7 +1846,7 @@ export function Launcher({ onSelectGame }: LauncherProps) {
 
                       <div class="mt-4 pt-3 border-t border-gray-800/80 flex items-center justify-between gap-2">
                         <div
-                          class="text-[11px] text-gray-500 font-mono flex items-center gap-1.5 truncate"
+                          class="text-[11px] text-gray-500 font-mono flex items-center gap-1.5 truncate min-w-0"
                           title={game.localPath || ""}
                         >
                           <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"></span>
@@ -1815,13 +1855,44 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                           </span>
                         </div>
 
-                        <button
-                          type="button"
-                          class="game-card__quick-play shrink-0"
-                          onClick={() => handleLaunchGame(game)}
-                        >
-                          플레이 ▶
-                        </button>
+                        <div class="flex items-center gap-1.5 shrink-0">
+                          {availableCores.length > 1 && (
+                            <select
+                              value={resolveGameCoreId(game.id)}
+                              onChange={(e) =>
+                                handleCoreChange(
+                                  game.id,
+                                  (e.target as HTMLSelectElement).value,
+                                )
+                              }
+                              onClick={(e) => e.stopPropagation()}
+                              data-testid={`core-select-${game.id}`}
+                              title="실행 에뮬레이터 코어 선택"
+                              class="px-1.5 py-1 text-[11px] rounded bg-gray-900 text-gray-200 border border-gray-700 hover:border-violet-500/60 focus:outline-none focus:border-violet-400 cursor-pointer"
+                            >
+                              {availableCores.map((core) => (
+                                <option
+                                  key={core.id}
+                                  value={core.id}
+                                  selected={resolveGameCoreId(game.id) === core.id}
+                                >
+                                  {core.supportsSnapshot
+                                    ? `📸 ${core.shortLabel}`
+                                    : core.shortLabel}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+
+                          <button
+                            type="button"
+                            class="game-card__quick-play shrink-0"
+                            data-testid={`play-btn-${game.id}`}
+                            onClick={() => handleLaunchGame(game)}
+                          >
+                            플레이 ▶
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -2383,6 +2454,31 @@ export function Launcher({ onSelectGame }: LauncherProps) {
                   ))}
                 </div>
               </div>
+
+              {availableCores.length > 1 && (
+                <div>
+                  <label class="block text-xs text-gray-400 mb-1">
+                    실행 코어 선택
+                  </label>
+                  <select
+                    value={customCoreId}
+                    onChange={(e) =>
+                      setCustomCoreId((e.target as HTMLSelectElement).value)
+                    }
+                    class="w-full px-3 py-2 bg-gray-950 border border-gray-700 rounded text-sm text-white focus:border-violet-400 focus:outline-none"
+                  >
+                    {availableCores.map((core) => (
+                      <option
+                        key={core.id}
+                        value={core.id}
+                        selected={customCoreId === core.id}
+                      >
+                        {core.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div class="p-3 bg-gray-950 rounded text-xs text-gray-400 space-y-1 font-mono border border-gray-800">
                 <div>파일명: {customFile.name}</div>
