@@ -45,14 +45,30 @@ function getPersistedSnapshotRelPath(slot: number): string {
 
 export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const screenContainerRef = useRef<HTMLDivElement>(null);
   const ciRef = useRef<CommandInterface | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const soundFreqRef = useRef<number>(44100);
   const audioQueueRef = useRef<Float32Array[]>([]);
   const audioOffsetRef = useRef<number>(0);
   const isMutedRef = useRef<boolean>(false);
   const currentSlotRef = useRef<number>(1);
   const savPathsBySlotRef = useRef<Map<number, string>>(new Map());
   const baselineSavPathsRef = useRef<Set<string>>(new Set());
+  const lastTouchTimeRef = useRef<number>(0);
+  const touchStateRef = useRef<{
+    touchId: number | null;
+    button: number;
+    pressed: boolean;
+    pressTimer: number | null;
+    downAt: number;
+  }>({
+    touchId: null,
+    button: 0,
+    pressed: false,
+    pressTimer: null,
+    downAt: 0,
+  });
 
   const [isReady, setIsReady] = useState(false);
   const [statusText, setStatusText] = useState("DOSBox-X 코어 초기화 중...");
@@ -62,9 +78,14 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
   const [savedSlots, setSavedSlots] = useState<Record<number, string>>({});
   const [isBusySnapshot, setIsBusySnapshot] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
+  const [touchRightClickMode, setTouchRightClickMode] = useState(false);
   const [frameSize, setFrameSize] = useState<{ width: number; height: number }>({
     width: 640,
     height: 400,
+  });
+  const [displaySize, setDisplaySize] = useState<{ width: number; height: number }>({
+    width: 640,
+    height: 480,
   });
 
   const toastTimerRef = useRef<number | null>(null);
@@ -276,6 +297,42 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
     }
   }, []);
 
+  // Dynamically fit canvas to the full available viewport at 4:3 aspect ratio
+  useEffect(() => {
+    const container = screenContainerRef.current;
+    if (!container) return;
+
+    const updateDisplaySize = () => {
+      const rect = container.getBoundingClientRect();
+      const cw = Math.floor(rect.width);
+      const ch = Math.floor(rect.height);
+      if (cw <= 0 || ch <= 0) return;
+
+      const aspect = 4 / 3;
+      let w: number;
+      let h: number;
+      if (cw / ch > aspect) {
+        h = ch;
+        w = Math.floor(ch * aspect);
+      } else {
+        w = cw;
+        h = Math.floor(cw / aspect);
+      }
+      setDisplaySize({ width: w, height: h });
+    };
+
+    updateDisplaySize();
+    const ro = new ResizeObserver(updateDisplaySize);
+    ro.observe(container);
+    window.addEventListener("resize", updateDisplaySize);
+    window.addEventListener("orientationchange", updateDisplaySize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", updateDisplaySize);
+      window.removeEventListener("orientationchange", updateDisplaySize);
+    };
+  }, []);
+
   // Main lifecycle: collect files via OCP VFS adapter, boot DOSBox-X, wire frame/audio/input
   useEffect(() => {
     let cancelled = false;
@@ -401,6 +458,7 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
         });
 
         const soundFreq = ci.soundFrequency() || 44100;
+        soundFreqRef.current = soundFreq;
         events.onSoundPush((samples) => {
           if (isMutedRef.current) return;
           if (audioQueueRef.current.length > 16) {
@@ -509,33 +567,192 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
     };
   }, [handleLoadSnapshot, handleSaveSnapshot]);
 
-  // Mouse handlers on canvas
-  const handleMouseMove = useCallback((e: MouseEvent) => {
-    const ci = ciRef.current;
-    const canvas = canvasRef.current;
-    if (!ci || !canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    ci.sendMouseMotion(normX, normY);
-  }, []);
+  const getNormalizedCanvasPos = useCallback(
+    (clientX: number, clientY: number): { nx: number; ny: number } | null => {
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+      return { nx, ny };
+    },
+    [],
+  );
 
-  const handleMouseDown = useCallback((e: MouseEvent) => {
-    const ci = ciRef.current;
-    if (!ci) return;
-    e.preventDefault();
-    const btn = e.button === 2 ? 2 : e.button === 1 ? 1 : 0;
-    ci.sendMouseButton(btn, true);
-  }, []);
+  // Mouse handlers on canvas (ignore synthetic mouse events shortly after touch)
+  const handleMouseMove = useCallback(
+    (e: MouseEvent) => {
+      if (Date.now() - lastTouchTimeRef.current < 500) return;
+      const ci = ciRef.current;
+      if (!ci) return;
+      const pos = getNormalizedCanvasPos(e.clientX, e.clientY);
+      if (!pos) return;
+      ci.sendMouseMotion(pos.nx, pos.ny);
+    },
+    [getNormalizedCanvasPos],
+  );
+
+  const handleMouseDown = useCallback(
+    (e: MouseEvent) => {
+      if (Date.now() - lastTouchTimeRef.current < 500) return;
+      const ci = ciRef.current;
+      if (!ci) return;
+      e.preventDefault();
+      ensureAudioStarted(soundFreqRef.current);
+      const pos = getNormalizedCanvasPos(e.clientX, e.clientY);
+      if (pos) ci.sendMouseMotion(pos.nx, pos.ny);
+      const btn = e.button === 2 ? 2 : e.button === 1 ? 1 : 0;
+      ci.sendMouseButton(btn, true);
+    },
+    [ensureAudioStarted, getNormalizedCanvasPos],
+  );
 
   const handleMouseUp = useCallback((e: MouseEvent) => {
+    if (Date.now() - lastTouchTimeRef.current < 500) return;
     const ci = ciRef.current;
     if (!ci) return;
     e.preventDefault();
     const btn = e.button === 2 ? 2 : e.button === 1 ? 1 : 0;
     ci.sendMouseButton(btn, false);
   }, []);
+
+  // Mobile touch-to-mouse handlers (attached with { passive: false } so preventDefault works on iOS/Android)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const releaseTouchButton = () => {
+      const ci = ciRef.current;
+      const st = touchStateRef.current;
+      if (st.pressTimer !== null) {
+        window.clearTimeout(st.pressTimer);
+        st.pressTimer = null;
+      }
+      if (ci && st.pressed) {
+        const elapsed = Date.now() - st.downAt;
+        const btn = st.button;
+        const release = () => {
+          ciRef.current?.sendMouseButton(btn, false);
+        };
+        if (elapsed < 45) {
+          window.setTimeout(release, 45 - elapsed);
+        } else {
+          release();
+        }
+      }
+      st.touchId = null;
+      st.pressed = false;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      const ci = ciRef.current;
+      if (!ci) return;
+      e.preventDefault();
+      lastTouchTimeRef.current = Date.now();
+      ensureAudioStarted(soundFreqRef.current);
+
+      // Two-finger tap -> right click (cancel/menu in DOS games)
+      if (e.touches.length >= 2) {
+        releaseTouchButton();
+        const t0 = e.touches[0];
+        const pos = getNormalizedCanvasPos(t0.clientX, t0.clientY);
+        if (pos) ci.sendMouseMotion(pos.nx, pos.ny);
+        window.setTimeout(() => {
+          ciRef.current?.sendMouseButton(2, true);
+          window.setTimeout(() => {
+            ciRef.current?.sendMouseButton(2, false);
+          }, 60);
+        }, 25);
+        return;
+      }
+
+      const touch = e.changedTouches[0];
+      if (!touch) return;
+      const pos = getNormalizedCanvasPos(touch.clientX, touch.clientY);
+      if (!pos) return;
+
+      const st = touchStateRef.current;
+      if (st.pressTimer !== null) {
+        window.clearTimeout(st.pressTimer);
+        st.pressTimer = null;
+      }
+
+      const button = touchRightClickMode ? 2 : 0;
+      st.touchId = touch.identifier;
+      st.button = button;
+      st.pressed = false;
+
+      // Move cursor first, then press slightly after so DOS mouse driver sees the new position
+      ci.sendMouseMotion(pos.nx, pos.ny);
+      st.pressTimer = window.setTimeout(() => {
+        st.pressTimer = null;
+        if (st.touchId === touch.identifier && ciRef.current) {
+          st.pressed = true;
+          st.downAt = Date.now();
+          ciRef.current.sendMouseButton(button, true);
+        }
+      }, 25);
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const ci = ciRef.current;
+      const st = touchStateRef.current;
+      if (!ci || st.touchId === null) return;
+      e.preventDefault();
+      lastTouchTimeRef.current = Date.now();
+
+      for (let i = 0; i < e.touches.length; i++) {
+        const touch = e.touches[i];
+        if (touch.identifier === st.touchId) {
+          const pos = getNormalizedCanvasPos(touch.clientX, touch.clientY);
+          if (pos) ci.sendMouseMotion(pos.nx, pos.ny);
+          break;
+        }
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      const ci = ciRef.current;
+      const st = touchStateRef.current;
+      if (!ci) return;
+      e.preventDefault();
+      lastTouchTimeRef.current = Date.now();
+
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        const touch = e.changedTouches[i];
+        if (touch.identifier === st.touchId) {
+          // If finger lifted before the 25ms press delay fired, still perform a quick tap click
+          if (st.pressTimer !== null && !st.pressed) {
+            window.clearTimeout(st.pressTimer);
+            st.pressTimer = null;
+            const btn = st.button;
+            st.touchId = null;
+            ci.sendMouseButton(btn, true);
+            window.setTimeout(() => {
+              ciRef.current?.sendMouseButton(btn, false);
+            }, 55);
+          } else {
+            releaseTouchButton();
+          }
+          break;
+        }
+      }
+    };
+
+    const opts: AddEventListenerOptions = { passive: false };
+    canvas.addEventListener("touchstart", onTouchStart, opts);
+    canvas.addEventListener("touchmove", onTouchMove, opts);
+    canvas.addEventListener("touchend", onTouchEnd, opts);
+    canvas.addEventListener("touchcancel", onTouchEnd, opts);
+    return () => {
+      releaseTouchButton();
+      canvas.removeEventListener("touchstart", onTouchStart, opts);
+      canvas.removeEventListener("touchmove", onTouchMove, opts);
+      canvas.removeEventListener("touchend", onTouchEnd, opts);
+      canvas.removeEventListener("touchcancel", onTouchEnd, opts);
+    };
+  }, [ensureAudioStarted, getNormalizedCanvasPos, touchRightClickMode]);
 
   return (
     <div
@@ -615,6 +832,20 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
 
           <button
             type="button"
+            onClick={() => setTouchRightClickMode((prev) => !prev)}
+            data-testid="touch-right-click-toggle"
+            class={`px-2 py-1 text-xs rounded border transition-colors ${
+              touchRightClickMode
+                ? "bg-amber-600/90 border-amber-400 text-white font-semibold"
+                : "bg-gray-800 hover:bg-gray-700 text-gray-200 border-gray-700"
+            }`}
+            title="터치 클릭 모드 전환 (좌클릭 / 우클릭, 두 손가락 탭은 항상 우클릭)"
+          >
+            {touchRightClickMode ? "👆 우클릭" : "👆 좌클릭"}
+          </button>
+
+          <button
+            type="button"
             onClick={handleToggleMute}
             class="px-2 py-1 text-xs rounded bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
             title="음소거 토글"
@@ -634,12 +865,23 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
       </header>
 
       {/* Emulator Canvas Area */}
-      <main class="relative flex-1 flex items-center justify-center overflow-hidden bg-black">
+      <main
+        ref={screenContainerRef}
+        class="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden bg-black"
+        style={{ touchAction: "none" }}
+      >
         <canvas
           ref={canvasRef}
           data-testid="dosbox-x-canvas"
-          class="max-w-full max-h-full w-auto h-auto object-contain cursor-crosshair"
-          style={{ imageRendering: "pixelated", aspectRatio: "4 / 3" }}
+          class="block cursor-none select-none"
+          style={{
+            width: `${displaySize.width}px`,
+            height: `${displaySize.height}px`,
+            imageRendering: "pixelated",
+            touchAction: "none",
+            WebkitTouchCallout: "none",
+            WebkitUserSelect: "none",
+          }}
           onMouseMove={handleMouseMove}
           onMouseDown={handleMouseDown}
           onMouseUp={handleMouseUp}
