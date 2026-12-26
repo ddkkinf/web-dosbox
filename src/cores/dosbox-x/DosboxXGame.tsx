@@ -602,7 +602,8 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
       ensureAudioStarted(soundFreqRef.current);
       const pos = getNormalizedCanvasPos(e.clientX, e.clientY);
       if (pos) ci.sendMouseMotion(pos.nx, pos.ny);
-      const btn = e.button === 2 ? 2 : e.button === 1 ? 1 : 0;
+      // DOSBox-X button mapping: 0 = left, 1 = right, 2 = middle
+      const btn = e.button === 2 ? 1 : e.button === 1 ? 2 : 0;
       ci.sendMouseButton(btn, true);
     },
     [ensureAudioStarted, getNormalizedCanvasPos],
@@ -613,7 +614,7 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
     const ci = ciRef.current;
     if (!ci) return;
     e.preventDefault();
-    const btn = e.button === 2 ? 2 : e.button === 1 ? 1 : 0;
+    const btn = e.button === 2 ? 1 : e.button === 1 ? 2 : 0;
     ci.sendMouseButton(btn, false);
   }, []);
 
@@ -652,16 +653,16 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
       lastTouchTimeRef.current = Date.now();
       ensureAudioStarted(soundFreqRef.current);
 
-      // Two-finger tap -> right click (cancel/menu in DOS games)
+      // Two-finger tap -> right click (button 1 in DOSBox-X)
       if (e.touches.length >= 2) {
         releaseTouchButton();
         const t0 = e.touches[0];
         const pos = getNormalizedCanvasPos(t0.clientX, t0.clientY);
         if (pos) ci.sendMouseMotion(pos.nx, pos.ny);
         window.setTimeout(() => {
-          ciRef.current?.sendMouseButton(2, true);
+          ciRef.current?.sendMouseButton(1, true);
           window.setTimeout(() => {
-            ciRef.current?.sendMouseButton(2, false);
+            ciRef.current?.sendMouseButton(1, false);
           }, 60);
         }, 25);
         return;
@@ -678,7 +679,8 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
         st.pressTimer = null;
       }
 
-      const button = touchRightClickMode ? 2 : 0;
+      // DOSBox-X button mapping: 0 = left, 1 = right
+      const button = touchRightClickMode ? 1 : 0;
       st.touchId = touch.identifier;
       st.button = button;
       st.pressed = false;
