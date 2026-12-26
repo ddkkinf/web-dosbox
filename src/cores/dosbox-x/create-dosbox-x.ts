@@ -23,6 +23,9 @@ export interface CreateDosboxXOptions {
   saveSlot?: number;
 }
 
+export const DOSBOX_X_SAVEFILE_NAME = "__dosbox_x_state.sav";
+export const DOSBOX_X_SAVEFILE_POSIX_PATH = `/home/web_user/${DOSBOX_X_SAVEFILE_NAME}`;
+
 export function buildDosboxXConfig(options: {
   entry: string;
   cycles?: number | string;
@@ -47,6 +50,7 @@ export function buildDosboxXConfig(options: {
     "machine=svga_s3",
     "memsize=16",
     `saveslot=${slot}`,
+    `savefile=${DOSBOX_X_SAVEFILE_POSIX_PATH}`,
     "forceloadstate=true",
     "compresssaveparts=true",
     "",

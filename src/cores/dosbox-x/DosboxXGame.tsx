@@ -1,43 +1,20 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { CommandInterface } from "emulators";
-import type { FsNode } from "emulators/dist/types/protocol/protocol";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { MountProgress } from "../../sources";
 import type { DosCoreRunnerProps } from "../types";
 import { createVfsCollector } from "../vfs-collector";
 import {
+  DOSBOX_X_SAVEFILE_NAME,
   createDosboxX,
   triggerDosboxXLoadState,
-  triggerDosboxXNextSlot,
-  triggerDosboxXPrevSlot,
   triggerDosboxXSaveState,
 } from "./create-dosbox-x";
 import { DOSBOX_X_CODE_TO_KEYCODE } from "./keymap";
+import { loadSnapshotFromIdb, saveSnapshotToIdb } from "./snapshot-storage";
 
 const SNAPSHOT_SLOTS = [1, 2, 3] as const;
-const SNAPSHOT_PERSIST_PREFIX = ".dosbox-x-snapshots";
-
-function flattenFsTree(node: FsNode, prefix = ""): Array<{ path: string; size: number }> {
-  const results: Array<{ path: string; size: number }> = [];
-  const current =
-    !node.name || node.name === "."
-      ? prefix
-      : prefix
-        ? `${prefix}/${node.name}`
-        : node.name;
-
-  if (node.nodes === null) {
-    if (current) {
-      results.push({ path: current, size: node.size ?? 0 });
-    }
-    return results;
-  }
-
-  for (const child of node.nodes) {
-    results.push(...flattenFsTree(child, current));
-  }
-  return results;
-}
+const SNAPSHOT_PERSIST_PREFIX = "dosbox_x_snapshots";
 
 function getPersistedSnapshotRelPath(slot: number): string {
   return `${SNAPSHOT_PERSIST_PREFIX}/slot${slot}.sav`;
@@ -53,8 +30,6 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
   const audioOffsetRef = useRef<number>(0);
   const isMutedRef = useRef<boolean>(false);
   const currentSlotRef = useRef<number>(1);
-  const savPathsBySlotRef = useRef<Map<number, string>>(new Map());
-  const baselineSavPathsRef = useRef<Set<string>>(new Set());
   const lastTouchTimeRef = useRef<number>(0);
   const touchStateRef = useRef<{
     touchId: number | null;
@@ -149,20 +124,9 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
     }
   }, []);
 
-  // Select slot by stepping DOSBox-X's internal slot counter from currentSlotRef to targetSlot
+  // Select active snapshot slot (each slot is persisted independently via savefile swap)
   const selectSlot = useCallback((targetSlot: number) => {
-    const ci = ciRef.current;
-    const prev = currentSlotRef.current;
-    if (targetSlot === prev) return;
-
-    if (ci) {
-      const diff = targetSlot - prev;
-      if (diff > 0) {
-        for (let i = 0; i < diff; i++) triggerDosboxXNextSlot(ci);
-      } else {
-        for (let i = 0; i < -diff; i++) triggerDosboxXPrevSlot(ci);
-      }
-    }
+    if (targetSlot === currentSlotRef.current) return;
     currentSlotRef.current = targetSlot;
     setActiveSlot(targetSlot);
   }, []);
@@ -174,75 +138,62 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
     const slot = currentSlotRef.current;
     setIsBusySnapshot(true);
     try {
-      const beforeTree = await ci.fsTree().catch(() => null);
-      const beforeFiles = new Map<string, number>();
-      if (beforeTree) {
-        for (const f of flattenFsTree(beforeTree)) {
-          beforeFiles.set(f.path, f.size);
-        }
-      }
+      // Remove previous temp savefile so we can reliably detect when DOSBox-X finishes writing
+      await ci.fsDeleteFile(DOSBOX_X_SAVEFILE_NAME).catch(() => {});
 
       triggerDosboxXSaveState(ci);
 
-      // Give DOSBox-X a short window to finish serializing the state into VFS
-      let detectedSavPath: string | null =
-        savPathsBySlotRef.current.get(slot) ?? null;
-
-      for (let attempt = 0; attempt < 8; attempt++) {
-        await new Promise((r) => setTimeout(r, 180));
-        const afterTree = await ci.fsTree().catch(() => null);
-        if (!afterTree) continue;
-
-        const savCandidates = flattenFsTree(afterTree).filter((f) =>
-          f.path.toLowerCase().endsWith(".sav"),
-        );
-
-        const changedOrNew = savCandidates.find((f) => {
-          const prevSize = beforeFiles.get(f.path);
-          return prevSize === undefined || prevSize !== f.size;
-        });
-
-        if (changedOrNew) {
-          detectedSavPath = changedOrNew.path;
-          break;
-        }
-        if (savCandidates.length > 0 && attempt >= 3) {
-          // Fallback: pick matching slot filename or last .sav file
-          const slotMatch = savCandidates.find((f) =>
-            new RegExp(`(^|[^0-9])${slot}\\.sav$`, "i").test(f.path),
-          );
-          detectedSavPath = (slotMatch ?? savCandidates[savCandidates.length - 1]).path;
-          break;
-        }
-      }
-
-      let persistedNote = "";
-      if (detectedSavPath) {
-        savPathsBySlotRef.current.set(slot, detectedSavPath);
+      // Wait for DOSBox-X to finish writing /home/web_user/__dosbox_x_state.sav
+      let savBytes: Uint8Array | null = null;
+      let prevLen = -1;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        await new Promise((r) => setTimeout(r, 150));
         try {
-          const savBytes = await ci.fsReadFile(detectedSavPath);
-          if (savBytes && savBytes.byteLength > 0) {
-            await source.saveFile(getPersistedSnapshotRelPath(slot), savBytes);
-            persistedNote = ` (${(savBytes.byteLength / 1024).toFixed(0)} KB · ${source.storageLabel} 저장)`;
+          const data = await ci.fsReadFile(DOSBOX_X_SAVEFILE_NAME);
+          if (data && data.byteLength > 0) {
+            if (data.byteLength === prevLen) {
+              savBytes = data;
+              break;
+            }
+            prevLen = data.byteLength;
+            savBytes = data;
           }
-        } catch (persistErr) {
-          console.warn("[DOSBox-X] Snapshot VFS read/persist skipped:", persistErr);
+        } catch {
+          // File not created yet
         }
       }
 
-      const nowLabel = new Date().toLocaleTimeString("ko-KR", {
+      if (!savBytes || savBytes.byteLength === 0) {
+        throw new Error("스냅샷 파일이 생성되지 않았습니다.");
+      }
+
+      // 1. Always persist to IndexedDB for instant cross-restart restore
+      const savedAt = await saveSnapshotToIdb(game.id, slot, savBytes);
+
+      // 2. Also persist to GameRuntimeSource (Local folder / Google Drive) in background
+      let storageNote = "브라우저 저장소";
+      try {
+        await source.saveFile(getPersistedSnapshotRelPath(slot), savBytes);
+        storageNote = source.storageLabel;
+      } catch (persistErr) {
+        console.warn("[DOSBox-X] Source snapshot sync skipped:", persistErr);
+      }
+
+      const nowLabel = new Date(savedAt).toLocaleTimeString("ko-KR", {
         hour: "2-digit",
         minute: "2-digit",
         second: "2-digit",
       });
       setSavedSlots((prev) => ({ ...prev, [slot]: nowLabel }));
-      showToast(`📸 스냅샷 슬롯 ${slot} 저장 완료${persistedNote}`);
+      showToast(
+        `📸 스냅샷 슬롯 ${slot} 저장 완료 (${(savBytes.byteLength / 1024).toFixed(0)} KB · ${storageNote})`,
+      );
     } catch (err: any) {
       showToast(`❌ 스냅샷 저장 실패: ${err?.message || err}`);
     } finally {
       setIsBusySnapshot(false);
     }
-  }, [isBusySnapshot, showToast, source]);
+  }, [game.id, isBusySnapshot, showToast, source]);
 
   const handleLoadSnapshot = useCallback(async () => {
     const ci = ciRef.current;
@@ -251,30 +202,40 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
     const slot = currentSlotRef.current;
     setIsBusySnapshot(true);
     try {
-      // If we have a persisted snapshot in storage and know its VFS path, restore it first
-      const vfsSavPath = savPathsBySlotRef.current.get(slot);
-      if (vfsSavPath && source.readSavedFile) {
-        try {
-          const persisted = await source.readSavedFile(
-            getPersistedSnapshotRelPath(slot),
-          );
-          if (persisted && persisted.byteLength > 0) {
-            await ci.fsWriteFile(vfsSavPath, persisted);
-          }
-        } catch {
-          // Use in-memory DOSBox-X slot directly
+      // Load from IndexedDB first, falling back to backing source (Local folder / Google Drive)
+      let savBytes: Uint8Array | null = null;
+      const fromIdb = await loadSnapshotFromIdb(game.id, slot).catch(() => null);
+      if (fromIdb && fromIdb.bytes.byteLength > 0) {
+        savBytes = fromIdb.bytes;
+      } else if (source.readSavedFile) {
+        const fromSource = await source
+          .readSavedFile(getPersistedSnapshotRelPath(slot))
+          .catch(() => null);
+        if (fromSource && fromSource.byteLength > 0) {
+          savBytes = fromSource;
+          void saveSnapshotToIdb(game.id, slot, fromSource).catch(() => {});
         }
       }
 
+      if (!savBytes || savBytes.byteLength === 0) {
+        showToast(`⚠️ 슬롯 ${slot}에 저장된 스냅샷이 없습니다.`);
+        return;
+      }
+
+      // Write a copy of snapshot bytes into DOSBox-X savefile path (Worker transfer detaches buffer)
+      const byteSize = savBytes.byteLength;
+      await ci.fsWriteFile(DOSBOX_X_SAVEFILE_NAME, new Uint8Array(savBytes));
       triggerDosboxXLoadState(ci);
       await new Promise((r) => setTimeout(r, 150));
-      showToast(`⏪ 스냅샷 슬롯 ${slot} 로드 완료`);
+      showToast(
+        `⏪ 스냅샷 슬롯 ${slot} 로드 완료 (${(byteSize / 1024).toFixed(0)} KB)`,
+      );
     } catch (err: any) {
       showToast(`❌ 스냅샷 로드 실패: ${err?.message || err}`);
     } finally {
       setIsBusySnapshot(false);
     }
-  }, [isBusySnapshot, showToast, source]);
+  }, [game.id, isBusySnapshot, showToast, source]);
 
   const handleToggleMute = useCallback(() => {
     const next = !isMutedRef.current;
@@ -362,10 +323,23 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
 
         if (cancelled) return;
 
-        // Check if persisted snapshots already exist in storage
-        if (source.readSavedFile) {
-          const restored: Record<number, string> = {};
-          for (const slot of SNAPSHOT_SLOTS) {
+        // Check if persisted snapshots already exist in IndexedDB or backing storage
+        const restored: Record<number, string> = {};
+        for (const slot of SNAPSHOT_SLOTS) {
+          try {
+            const fromIdb = await loadSnapshotFromIdb(game.id, slot);
+            if (fromIdb && fromIdb.bytes.byteLength > 0) {
+              restored[slot] = new Date(fromIdb.savedAt).toLocaleTimeString("ko-KR", {
+                hour: "2-digit",
+                minute: "2-digit",
+                second: "2-digit",
+              });
+              continue;
+            }
+          } catch {
+            // Ignore IDB read error
+          }
+          if (source.readSavedFile) {
             try {
               const data = await source.readSavedFile(
                 getPersistedSnapshotRelPath(slot),
@@ -377,17 +351,12 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
               // Ignore missing snapshot slot
             }
           }
-          if (!cancelled && Object.keys(restored).length > 0) {
-            setSavedSlots(restored);
-          }
+        }
+        if (!cancelled && Object.keys(restored).length > 0) {
+          setSavedSlots(restored);
         }
 
         const collectedFiles = collector.getFiles();
-        for (const f of collectedFiles) {
-          if (f.path.toLowerCase().endsWith(".sav")) {
-            baselineSavPathsRef.current.add(f.path);
-          }
-        }
 
         setStatusText("DOSBox-X 엔진 시작 중...");
         const ci = await createDosboxX({
@@ -518,7 +487,7 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
       }
       source.dispose?.();
     };
-  }, [ensureAudioStarted, game.cycles, game.entry, game.title, onExit, showToast, source]);
+  }, [ensureAudioStarted, game.cycles, game.entry, game.id, game.title, onExit, showToast, source]);
 
   // Keyboard listener (physical e.code -> GLFW keyCode, F6/F7 snapshot shortcuts)
   useEffect(() => {
