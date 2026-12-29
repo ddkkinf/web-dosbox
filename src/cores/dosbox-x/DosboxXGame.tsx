@@ -2,6 +2,13 @@
 import type { CommandInterface } from "emulators";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { MountProgress } from "../../sources";
+import {
+  detectTouchPrimaryDevice,
+  isPortraitViewport,
+  lockLandscapeOrientation,
+  requestMobileLandscape,
+  unlockOrientation,
+} from "../../utils/mobile-orientation";
 import type { DosCoreRunnerProps } from "../types";
 import { createVfsCollector } from "../vfs-collector";
 import {
@@ -45,6 +52,17 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
     downAt: 0,
   });
 
+  const [isTouchPrimary] = useState<boolean>(() => detectTouchPrimaryDevice());
+  const [isPortrait, setIsPortrait] = useState<boolean>(() =>
+    isPortraitViewport(),
+  );
+  const [autoLandscape, setAutoLandscape] = useState<boolean>(
+    () => isTouchPrimary,
+  );
+  const isRotatedLandscape = isTouchPrimary && autoLandscape && isPortrait;
+  const isRotatedLandscapeRef = useRef(isRotatedLandscape);
+  isRotatedLandscapeRef.current = isRotatedLandscape;
+
   const [isReady, setIsReady] = useState(false);
   const [statusText, setStatusText] = useState("DOSBox-X 코어 초기화 중...");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -53,6 +71,7 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
   const [savedSlots, setSavedSlots] = useState<Record<number, string>>({});
   const [isBusySnapshot, setIsBusySnapshot] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [touchRightClickMode, setTouchRightClickMode] = useState(false);
   const [frameSize, setFrameSize] = useState<{ width: number; height: number }>({
     width: 640,
@@ -249,38 +268,86 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
   }, []);
 
   const handleFullscreen = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    if (document.fullscreenElement) {
-      void document.exitFullscreen();
+    const doc = window.document;
+    if (!doc.fullscreenElement) {
+      const req = doc.documentElement.requestFullscreen?.();
+      if (req && typeof req.then === "function") {
+        req
+          .then(() => {
+            if (isTouchPrimary) {
+              void lockLandscapeOrientation();
+            }
+          })
+          .catch(() => {
+            // Ignore fullscreen request errors on unsupported mobile browsers
+          });
+      }
     } else {
-      void canvas.requestFullscreen?.();
+      doc.exitFullscreen?.().catch(() => {
+        // Ignore fullscreen exit errors
+      });
+      if (isTouchPrimary) {
+        unlockOrientation();
+      }
     }
+  }, [isTouchPrimary]);
+
+  const toggleAutoLandscape = useCallback(() => {
+    const next = !autoLandscape;
+    setAutoLandscape(next);
+    if (next) {
+      void requestMobileLandscape();
+      showToast("가로(랜드스케이프) 모드 ON");
+    } else {
+      unlockOrientation();
+      showToast("가로(랜드스케이프) 자동 고정 OFF");
+    }
+  }, [autoLandscape, showToast]);
+
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      setIsFullscreen(!!window.document.fullscreenElement);
+    };
+    window.document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => {
+      window.document.removeEventListener(
+        "fullscreenchange",
+        onFullscreenChange,
+      );
+    };
   }, []);
 
   // Dynamically fit canvas to the full available viewport at 4:3 aspect ratio
+  // Uses clientWidth/clientHeight (layout dimensions before CSS rotate(90deg))
+  const updateDisplaySize = useCallback(() => {
+    setIsPortrait(isPortraitViewport());
+    const container = screenContainerRef.current;
+    if (!container) return;
+    const cw = Math.floor(container.clientWidth);
+    const ch = Math.floor(container.clientHeight);
+    if (cw <= 0 || ch <= 0) return;
+
+    const aspect = 4 / 3;
+    let w: number;
+    let h: number;
+    if (cw / ch > aspect) {
+      h = ch;
+      w = Math.floor(ch * aspect);
+    } else {
+      w = cw;
+      h = Math.floor(cw / aspect);
+    }
+    setDisplaySize({ width: w, height: h });
+  }, []);
+
+  useEffect(() => {
+    const rafId = window.requestAnimationFrame(updateDisplaySize);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isRotatedLandscape, updateDisplaySize]);
+
   useEffect(() => {
     const container = screenContainerRef.current;
     if (!container) return;
-
-    const updateDisplaySize = () => {
-      const rect = container.getBoundingClientRect();
-      const cw = Math.floor(rect.width);
-      const ch = Math.floor(rect.height);
-      if (cw <= 0 || ch <= 0) return;
-
-      const aspect = 4 / 3;
-      let w: number;
-      let h: number;
-      if (cw / ch > aspect) {
-        h = ch;
-        w = Math.floor(ch * aspect);
-      } else {
-        w = cw;
-        h = Math.floor(cw / aspect);
-      }
-      setDisplaySize({ width: w, height: h });
-    };
 
     updateDisplaySize();
     const ro = new ResizeObserver(updateDisplaySize);
@@ -292,7 +359,7 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
       window.removeEventListener("resize", updateDisplaySize);
       window.removeEventListener("orientationchange", updateDisplaySize);
     };
-  }, []);
+  }, [updateDisplaySize]);
 
   // Main lifecycle: collect files via OCP VFS adapter, boot DOSBox-X, wire frame/audio/input
   useEffect(() => {
@@ -542,6 +609,17 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
       if (!canvas) return null;
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return null;
+      if (isRotatedLandscapeRef.current) {
+        const uPhys = Math.max(
+          0,
+          Math.min(1, (clientX - rect.left) / rect.width),
+        );
+        const vPhys = Math.max(
+          0,
+          Math.min(1, (clientY - rect.top) / rect.height),
+        );
+        return { nx: vPhys, ny: 1 - uPhys };
+      }
       const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
       const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
       return { nx, ny };
@@ -727,34 +805,43 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
 
   return (
     <div
-      class="fixed inset-0 bg-black text-gray-100 flex flex-col select-none"
+      class={`game text-gray-100 ${isRotatedLandscape ? "game--rotated-landscape" : ""}`}
       data-core-id="dosbox-x"
     >
-      {/* Top Toolbar */}
-      <header class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-gray-950/95 border-b border-gray-800 z-20">
-        <div class="flex items-center gap-2 min-w-0">
+      {/* Responsive Toolbar: Left slim sidebar in landscape / rotated-landscape, Top bar in portrait */}
+      <header
+        class="dosbox-x__toolbar"
+        onMouseDown={(e) => e.preventDefault()}
+      >
+        {/* Top / Left Group: Exit, Badge, Snapshot Slots & Save/Load */}
+        <div class="dosbox-x__toolbar-group">
           {onExit && (
             <button
               type="button"
               onClick={onExit}
-              class="px-2.5 py-1 text-xs rounded bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
+              class="dosbox-x__btn bg-red-900/70 hover:bg-red-800 active:bg-red-700 text-gray-100 border border-red-700/60"
               data-testid="dosbox-x-exit"
+              title="런처 목록으로 돌아가기"
             >
-              ← 목록
+              <span>←</span>
+              <span>목록</span>
             </button>
           )}
-          <span class="px-2 py-0.5 text-[11px] font-bold rounded bg-violet-600/90 text-white">
-            DOSBox-X
+          <span
+            class="dosbox-x__badge"
+            title={`DOSBox-X · ${game.title} (${frameSize.width}×${frameSize.height})`}
+          >
+            DBX
           </span>
-          <span class="text-sm font-semibold truncate">{game.title}</span>
-          <span class="hidden md:inline text-[11px] text-gray-400 font-mono">
+          <span class="dosbox-x__meta text-xs font-semibold truncate max-w-[140px]">
+            {game.title}
+          </span>
+          <span class="dosbox-x__meta text-[11px] text-gray-400 font-mono">
             ({frameSize.width}×{frameSize.height})
           </span>
-        </div>
 
-        {/* Snapshot Controls */}
-        <div class="flex flex-wrap items-center gap-1.5">
-          <div class="flex items-center rounded bg-gray-900 border border-gray-700 p-0.5">
+          {/* Snapshot Slots */}
+          <div class="dosbox-x__slots">
             {SNAPSHOT_SLOTS.map((slot) => (
               <button
                 key={slot}
@@ -762,7 +849,7 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
                 disabled={!isReady || isBusySnapshot}
                 onClick={() => selectSlot(slot)}
                 data-testid={`snapshot-slot-${slot}`}
-                class={`px-2 py-0.5 text-[11px] rounded transition-colors ${
+                class={`dosbox-x__slot-btn ${
                   activeSlot === slot
                     ? "bg-violet-600 text-white font-bold"
                     : "text-gray-400 hover:text-gray-200"
@@ -784,10 +871,11 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
             disabled={!isReady || isBusySnapshot}
             onClick={() => void handleSaveSnapshot()}
             data-testid="snapshot-save-btn"
-            class="px-2.5 py-1 text-xs font-semibold rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white shadow-sm"
+            class="dosbox-x__btn font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white shadow-sm"
             title="현재 메모리/화면 상태를 스냅샷으로 저장 (F6)"
           >
-            📸 스냅샷 저장 (F6)
+            <span>📸</span>
+            <span>저장</span>
           </button>
 
           <button
@@ -795,42 +883,71 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
             disabled={!isReady || isBusySnapshot}
             onClick={() => void handleLoadSnapshot()}
             data-testid="snapshot-load-btn"
-            class="px-2.5 py-1 text-xs font-semibold rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white shadow-sm"
+            class="dosbox-x__btn font-semibold bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white shadow-sm"
             title="저장된 스냅샷을 즉시 복원 (F7)"
           >
-            ⏪ 스냅샷 로드 (F7)
+            <span>⏪</span>
+            <span>로드</span>
           </button>
+        </div>
 
+        {/* Bottom / Right Group: Touch Click Mode, Auto-Landscape, Mute, Fullscreen */}
+        <div class="dosbox-x__toolbar-group">
           <button
             type="button"
             onClick={() => setTouchRightClickMode((prev) => !prev)}
             data-testid="touch-right-click-toggle"
-            class={`px-2 py-1 text-xs rounded border transition-colors ${
+            class={`dosbox-x__btn border ${
               touchRightClickMode
                 ? "bg-amber-600/90 border-amber-400 text-white font-semibold"
                 : "bg-gray-800 hover:bg-gray-700 text-gray-200 border-gray-700"
             }`}
             title="터치 클릭 모드 전환 (좌클릭 / 우클릭, 두 손가락 탭은 항상 우클릭)"
           >
-            {touchRightClickMode ? "👆 우클릭" : "👆 좌클릭"}
+            <span>👆</span>
+            <span>{touchRightClickMode ? "우클릭" : "좌클릭"}</span>
           </button>
+
+          {isTouchPrimary && (
+            <button
+              type="button"
+              onClick={toggleAutoLandscape}
+              class={`dosbox-x__btn border ${
+                autoLandscape
+                  ? "bg-emerald-600/30 border-emerald-500/60 text-emerald-300"
+                  : "bg-gray-800 hover:bg-gray-700 text-gray-400 border-gray-700"
+              }`}
+              title={
+                autoLandscape
+                  ? "자동 가로(랜드스케이프) 모드 ON (누르면 해제)"
+                  : "자동 가로(랜드스케이프) 모드 OFF (누르면 가로 고정)"
+              }
+            >
+              <span>📱</span>
+              <span>가로</span>
+            </button>
+          )}
 
           <button
             type="button"
             onClick={handleToggleMute}
-            class="px-2 py-1 text-xs rounded bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
+            class="dosbox-x__btn bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
             title="음소거 토글"
           >
-            {isMuted ? "🔇" : "🔊"}
+            <span>{isMuted ? "🔇" : "🔊"}</span>
           </button>
 
           <button
             type="button"
             onClick={handleFullscreen}
-            class="px-2 py-1 text-xs rounded bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
+            class={`dosbox-x__btn border ${
+              isFullscreen
+                ? "bg-violet-600/40 border-violet-400 text-white"
+                : "bg-gray-800 hover:bg-gray-700 text-gray-200 border-gray-700"
+            }`}
             title="전체화면"
           >
-            ⛶
+            <span>⛶</span>
           </button>
         </div>
       </header>

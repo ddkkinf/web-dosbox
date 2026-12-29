@@ -220,6 +220,69 @@
     pointer-events: auto;
   }
 
+  /** DOSBox-X Sidebar / Toolbar (Top in portrait, Left sidebar in landscape or rotated landscape) */
+  .dosbox-x__toolbar {
+    @apply flex flex-row items-center justify-between gap-1.5 px-2 py-1.5 bg-gray-950/95 border-b border-gray-800 z-20 shrink-0 overflow-x-auto;
+    @apply landscape:flex-col landscape:justify-between landscape:items-center landscape:w-[56px] landscape:px-1 landscape:py-2 landscape:border-b-0 landscape:border-r landscape:border-gray-800 landscape:overflow-x-hidden landscape:overflow-y-auto;
+  }
+
+  .game--rotated-landscape .dosbox-x__toolbar {
+    @apply flex-col justify-between items-center w-[56px] px-1 py-2 border-b-0 border-r border-gray-800 overflow-x-hidden overflow-y-auto;
+  }
+
+  .dosbox-x__toolbar-group {
+    @apply flex flex-row items-center gap-1.5 shrink-0;
+    @apply landscape:flex-col landscape:items-center landscape:gap-1.5 landscape:w-full;
+  }
+
+  .game--rotated-landscape .dosbox-x__toolbar-group {
+    @apply flex-col items-center gap-1.5 w-full;
+  }
+
+  .dosbox-x__slots {
+    @apply flex flex-row items-center rounded bg-gray-900 border border-gray-700 p-0.5 gap-0.5;
+    @apply landscape:flex-col landscape:w-full;
+  }
+
+  .game--rotated-landscape .dosbox-x__slots {
+    @apply flex-col w-full;
+  }
+
+  .dosbox-x__slot-btn {
+    @apply px-2 py-0.5 text-[11px] rounded transition-colors text-center;
+    @apply landscape:w-full landscape:px-0.5 landscape:py-1 landscape:text-[10px];
+  }
+
+  .game--rotated-landscape .dosbox-x__slot-btn {
+    @apply w-full px-0.5 py-1 text-[10px];
+  }
+
+  .dosbox-x__btn {
+    @apply flex flex-row items-center justify-center gap-1 px-2 py-1 text-xs rounded transition-colors shrink-0 whitespace-nowrap;
+    @apply landscape:flex-col landscape:gap-0.5 landscape:w-full landscape:px-1 landscape:py-1.5 landscape:text-[10px] landscape:leading-none;
+  }
+
+  .game--rotated-landscape .dosbox-x__btn {
+    @apply flex-col gap-0.5 w-full px-1 py-1.5 text-[10px] leading-none;
+  }
+
+  .dosbox-x__meta {
+    @apply hidden sm:inline landscape:hidden;
+  }
+
+  .game--rotated-landscape .dosbox-x__meta {
+    @apply hidden;
+  }
+
+  .dosbox-x__badge {
+    @apply px-1.5 py-0.5 text-[10px] font-bold rounded bg-violet-600/90 text-white shrink-0;
+    @apply landscape:w-full landscape:text-center landscape:px-0.5 landscape:text-[9px] landscape:tracking-tighter;
+  }
+
+  .game--rotated-landscape .dosbox-x__badge {
+    @apply w-full text-center px-0.5 text-[9px] tracking-tighter;
+  }
+
   /** Toast */
   .toast {
     @apply absolute bottom-6 left-1/2 -translate-x-1/2 px-3 py-2 bg-gray-900/90 text-amber-300 border border-amber-500/30 shadow-2xl pointer-events-none rounded transition-opacity duration-500 opacity-0 text-xs whitespace-pre text-center z-50;
