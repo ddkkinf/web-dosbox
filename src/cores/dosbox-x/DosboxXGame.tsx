@@ -515,11 +515,32 @@ export function DosboxXGame({ game, source, onExit }: DosCoreRunnerProps) {
           }
         });
 
-        events.onExit(() => {
-          if (!cancelled) {
+        let hasExited = false;
+        const triggerExit = () => {
+          if (!cancelled && !hasExited) {
+            hasExited = true;
             onExit?.();
           }
-        });
+        };
+
+        // Note: emulators v8's CommandInterfaceOverTransportLayer.onExit() handles
+        // backend-initiated "ws-exit" (e.g., DOS `exit` in [autoexec]) without calling
+        // events().fireExit() unless ci.exit() was initiated from JS. Hook both.
+        events.onExit(triggerExit);
+        const ciInternal = ci as unknown as {
+          exited?: boolean;
+          onExit?: (...args: unknown[]) => void;
+        };
+        if (typeof ciInternal.onExit === "function") {
+          const origOnExit = ciInternal.onExit;
+          ciInternal.onExit = function (...args: unknown[]) {
+            origOnExit.apply(this, args);
+            triggerExit();
+          };
+        }
+        if (ciInternal.exited) {
+          triggerExit();
+        }
 
         setIsReady(true);
         showToast("DOSBox-X 실행 완료 · F6 스냅샷 저장 / F7 스냅샷 로드");

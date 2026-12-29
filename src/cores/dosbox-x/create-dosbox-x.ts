@@ -38,7 +38,11 @@ export function buildDosboxXConfig(options: {
         ? `fixed ${options.cycles}`
         : String(options.cycles);
 
-  const entryCommand = options.entry.replace(/\//g, "\\").trim();
+  const normalizedEntry = options.entry.replace(/\//g, "\\").trim();
+  const firstToken = normalizedEntry.split(/\s+/)[0] || "";
+  const entryCommand = firstToken.toUpperCase().endsWith(".BAT")
+    ? `CALL ${normalizedEntry}`
+    : normalizedEntry;
   const slot = options.saveSlot ?? 1;
 
   const dosboxConf = [
@@ -86,6 +90,7 @@ export function buildDosboxXConfig(options: {
     "mount c .",
     "c:",
     entryCommand,
+    "exit",
     "",
   ].join("\n");
 
